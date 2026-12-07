@@ -14,7 +14,10 @@ use everysearch_platform::windows::shell::{launch_elevated_indexd, open_item, pi
 use everysearch_ui::components::{action_button, modal_shell, pill_toggle, status_pill};
 use everysearch_ui::text_input::TextInput;
 use everysearch_ui::theme::{self, ThemeMode};
-use gpui::{AnyElement, CursorStyle, Entity, FontWeight, Styled as _, div, prelude::*, px};
+use gpui::{
+    AnyElement, ClickEvent, CursorStyle, Entity, FontWeight, MouseButton, Styled as _, Window, div,
+    prelude::*, px,
+};
 
 use crate::build_info;
 use crate::i18n::{self, Language};
@@ -67,6 +70,8 @@ pub(crate) struct DialogInputs {
     pub(crate) filter_macro_input: Entity<TextInput>,
     pub(crate) filter_query_input: Entity<TextInput>,
     pub(crate) bookmark_name_input: Entity<TextInput>,
+    pub(crate) selected_exclude_name: Option<usize>,
+    pub(crate) selected_exclude_path: Option<usize>,
     pub(crate) status_note: Option<String>,
 }
 
@@ -100,6 +105,8 @@ impl DialogInputs {
             filter_macro_input,
             filter_query_input,
             bookmark_name_input,
+            selected_exclude_name: None,
+            selected_exclude_path: None,
             status_note: None,
         }
     }
@@ -144,6 +151,22 @@ fn push_unique_exclude_names(target: &mut Vec<String>, raw: &str) {
 fn push_unique_exclude_path(target: &mut Vec<PathBuf>, pb: PathBuf) {
     if !pb.as_os_str().is_empty() && !target.iter().any(|existing| path_key_eq(existing, &pb)) {
         target.push(pb);
+    }
+}
+
+fn adjust_selection_after_remove(
+    selected: &mut Option<usize>,
+    removed_ix: usize,
+    new_len: usize,
+) {
+    if new_len == 0 {
+        *selected = None;
+    } else if let Some(sel) = *selected {
+        if sel == removed_ix {
+            *selected = Some(removed_ix.min(new_len - 1));
+        } else if sel > removed_ix {
+            *selected = Some(sel - 1);
+        }
     }
 }
 
@@ -722,42 +745,182 @@ fn render_tab_exclude(
         .into_any_element()
 }
 
-fn render_exclude_names_card(
-    inputs: &DialogInputs,
+fn render_exclude_listbox(
+    list_id: &'static str,
+    row_prefix: &'static str,
+    items: &[String],
+    selected: Option<usize>,
+    empty_label: &'static str,
+    on_select: impl Fn(&mut MainWindow, usize, &mut gpui::Context<MainWindow>) + Clone + 'static,
+    on_remove: impl Fn(&mut MainWindow, usize, &mut gpui::Context<MainWindow>) + Clone + 'static,
+    cx: &mut gpui::Context<MainWindow>,
+) -> gpui::Div {
+    let mut list_inner = div()
+        .id(list_id)
+        .size_full()
+        .overflow_y_scroll()
+        .p(px(4.0))
+        .flex()
+        .flex_col()
+        .gap(px(2.0));
+
+    if items.is_empty() {
+        list_inner = list_inner.child(
+            div()
+                .size_full()
+                .flex()
+                .items_center()
+                .justify_center()
+                .px(px(12.0))
+                .text_size(px(12.0))
+                .text_color(theme::text_placeholder())
+                .child(empty_label),
+        );
+    } else {
+        for (ix, entry) in items.iter().enumerate() {
+            list_inner = list_inner.child(render_exclude_list_row(
+                row_prefix,
+                ix,
+                entry,
+                selected == Some(ix),
+                on_select.clone(),
+                on_remove.clone(),
+                cx,
+            ));
+        }
+    }
+
+    div()
+        .flex_1()
+        .min_w_0()
+        .h(px(136.0))
+        .rounded(theme::r_sm())
+        .border_1()
+        .border_color(theme::border_strong())
+        .bg(theme::surface())
+        .overflow_hidden()
+        .child(list_inner)
+}
+
+fn render_exclude_list_row(
+    row_prefix: &'static str,
+    ix: usize,
+    entry: &str,
+    is_sel: bool,
+    on_select: impl Fn(&mut MainWindow, usize, &mut gpui::Context<MainWindow>) + 'static,
+    on_remove: impl Fn(&mut MainWindow, usize, &mut gpui::Context<MainWindow>) + 'static,
+    cx: &mut gpui::Context<MainWindow>,
+) -> gpui::Stateful<gpui::Div> {
+    let glyph = if entry.contains('*') || entry.contains('?') {
+        "✳"
+    } else {
+        "📁"
+    };
+    div()
+        .id(format!("{row_prefix}-{ix}"))
+        .w_full()
+        .h(px(26.0))
+        .px(px(8.0))
+        .flex()
+        .items_center()
+        .justify_between()
+        .gap(px(8.0))
+        .rounded(px(4.0))
+        .border_1()
+        .cursor(CursorStyle::PointingHand)
+        .when(is_sel, |d| {
+            d.bg(theme::row_selected())
+                .border_color(theme::accent())
+                .font_weight(FontWeight::MEDIUM)
+                .text_color(theme::text())
+        })
+        .when(!is_sel, |d| {
+            d.border_color(gpui::transparent_black())
+                .bg(if ix % 2 == 1 {
+                    theme::row_stripe()
+                } else {
+                    gpui::transparent_black()
+                })
+                .text_color(theme::text())
+                .hover(|s| s.bg(theme::row_hover()))
+        })
+        .on_click(cx.listener(move |this, _, _, cx| on_select(this, ix, cx)))
+        .child(
+            div()
+                .flex_1()
+                .min_w_0()
+                .flex()
+                .items_center()
+                .gap(px(6.0))
+                .child(div().text_size(px(11.5)).child(glyph))
+                .child(
+                    div()
+                        .flex_1()
+                        .min_w_0()
+                        .text_size(px(12.0))
+                        .truncate()
+                        .child(entry.to_owned()),
+                ),
+        )
+        .child(
+            div()
+                .id(format!("{row_prefix}-rm-{ix}"))
+                .px(px(5.0))
+                .py(px(1.0))
+                .rounded(px(3.0))
+                .text_size(px(11.0))
+                .text_color(theme::text_muted())
+                .hover(|s| s.bg(theme::row_hover()).text_color(theme::danger()))
+                .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+                .on_click(cx.listener(move |this, _, _, cx| {
+                    cx.stop_propagation();
+                    on_remove(this, ix, cx);
+                }))
+                .child("✕"),
+        )
+}
+
+fn remove_exclude_name_at(
+    win: &mut MainWindow,
+    ix: usize,
+    cx: &mut gpui::Context<MainWindow>,
+) {
+    let mut next = win.state.settings.read().clone();
+    if ix < next.excluded_names.len() {
+        next.excluded_names.remove(ix);
+        adjust_selection_after_remove(
+            &mut win.dialogs.selected_exclude_name,
+            ix,
+            next.excluded_names.len(),
+        );
+        win.state.update_settings(next);
+        cx.notify();
+    }
+}
+
+fn remove_exclude_path_at(
+    win: &mut MainWindow,
+    ix: usize,
+    cx: &mut gpui::Context<MainWindow>,
+) {
+    let mut next = win.state.settings.read().clone();
+    if ix < next.exclusions.len() {
+        next.exclusions.remove(ix);
+        adjust_selection_after_remove(
+            &mut win.dialogs.selected_exclude_path,
+            ix,
+            next.exclusions.len(),
+        );
+        win.state.update_settings(next);
+        cx.notify();
+    }
+}
+
+fn render_exclude_name_presets(
     settings: &Settings,
     cx: &mut gpui::Context<MainWindow>,
 ) -> gpui::Div {
-    let s = i18n::strings();
-    let active_names = if settings.excluded_names.is_empty() {
-        div()
-            .text_size(px(11.5))
-            .text_color(theme::text_muted())
-            .child(s.lbl_no_exclude_names)
-            .into_any_element()
-    } else {
-        settings
-            .excluded_names
-            .iter()
-            .enumerate()
-            .fold(div().flex().flex_wrap().gap(px(6.0)), |d, (ix, name)| {
-                d.child(pill_toggle(
-                    format!("rm-ex-name-{ix}"),
-                    format!("{name} ✕"),
-                    true,
-                    cx.listener(move |this, _, _, cx| {
-                        let mut next = this.state.settings.read().clone();
-                        if ix < next.excluded_names.len() {
-                            next.excluded_names.remove(ix);
-                            this.state.update_settings(next);
-                            cx.notify();
-                        }
-                    }),
-                ))
-            })
-            .into_any_element()
-    };
-
-    let preset_pills = PRESET_EXCLUDE_NAMES.iter().enumerate().fold(
+    PRESET_EXCLUDE_NAMES.iter().enumerate().fold(
         div().flex().flex_wrap().gap(px(5.0)),
         |d, (ix, &preset)| {
             let active = settings
@@ -776,39 +939,103 @@ fn render_exclude_names_card(
                         .position(|n| n.eq_ignore_ascii_case(preset))
                     {
                         next.excluded_names.remove(pos);
+                        adjust_selection_after_remove(
+                            &mut this.dialogs.selected_exclude_name,
+                            pos,
+                            next.excluded_names.len(),
+                        );
                     } else {
                         next.excluded_names.push(preset.to_owned());
+                        this.dialogs.selected_exclude_name =
+                            Some(next.excluded_names.len() - 1);
                     }
                     this.state.update_settings(next);
                     cx.notify();
                 }),
             ))
         },
-    );
+    )
+}
 
-    section_card(s.sec_exclude_names)
-        .child(div().text_size(px(11.5)).text_color(theme::text_muted()).child(s.hint_exclude_names))
-        .child(active_names)
-        .child(div().pt(px(2.0)).text_size(px(11.0)).text_color(theme::text_muted()).child(s.lbl_common_presets))
-        .child(preset_pills)
-        .child(
-            div()
-                .pt(px(4.0))
-                .flex()
-                .items_center()
-                .gap(px(6.0))
-                .child(flex_input_box(inputs.exclude_name_input.clone()))
-                .child(action_button("add-ex-name", s.btn_add_exclude_name, true, cx.listener(|this, _, _, cx| {
-                    let raw = this.dialogs.exclude_name_input.read(cx).committed_text();
-                    if !raw.trim().is_empty() {
-                        let mut next = this.state.settings.read().clone();
-                        push_unique_exclude_names(&mut next.excluded_names, &raw);
-                        this.state.update_settings(next);
-                        this.dialogs.exclude_name_input.update(cx, |i, cx| i.set_text("", cx));
-                        cx.notify();
-                    }
-                }))),
-        )
+fn render_exclude_names_card(
+    inputs: &DialogInputs,
+    settings: &Settings,
+    cx: &mut gpui::Context<MainWindow>,
+) -> gpui::Div {
+    let s = i18n::strings();
+    let has_items = !settings.excluded_names.is_empty();
+    let can_remove = inputs
+        .selected_exclude_name
+        .is_some_and(|i| i < settings.excluded_names.len());
+    let listbox = render_exclude_listbox(
+        "excl-names-listbox",
+        "ex-name-row",
+        &settings.excluded_names,
+        inputs.selected_exclude_name,
+        s.lbl_no_exclude_names,
+        |win, ix, cx| {
+            win.dialogs.selected_exclude_name = Some(ix);
+            cx.notify();
+        },
+        remove_exclude_name_at,
+        cx,
+    );
+    let side_actions = div()
+        .w(px(84.0))
+        .flex_shrink_0()
+        .flex()
+        .flex_col()
+        .gap(px(6.0))
+        .child(list_side_button(
+            "rm-sel-ex-name",
+            s.btn_remove_selected,
+            can_remove,
+            cx.listener(|this, _, _, cx| {
+                if let Some(ix) = this.dialogs.selected_exclude_name {
+                    remove_exclude_name_at(this, ix, cx);
+                }
+            }),
+        ))
+        .child(list_side_button(
+            "clr-ex-names",
+            s.btn_clear_all,
+            has_items,
+            cx.listener(|this, _, _, cx| {
+                let mut next = this.state.settings.read().clone();
+                next.excluded_names.clear();
+                this.dialogs.selected_exclude_name = None;
+                this.state.update_settings(next);
+                cx.notify();
+            }),
+        ));
+
+    section_card_with_badge(
+        s.sec_exclude_names,
+        Some(i18n::fmt_list_count(settings.excluded_names.len())),
+    )
+    .child(div().text_size(px(11.5)).text_color(theme::text_muted()).child(s.hint_exclude_names))
+    .child(div().flex().items_start().gap(px(8.0)).child(listbox).child(side_actions))
+    .child(
+        div()
+            .pt(px(2.0))
+            .flex()
+            .items_center()
+            .gap(px(6.0))
+            .child(flex_input_box(inputs.exclude_name_input.clone()))
+            .child(action_button("add-ex-name", s.btn_add_exclude_name, true, cx.listener(|this, _, _, cx| {
+                let raw = this.dialogs.exclude_name_input.read(cx).committed_text();
+                if !raw.trim().is_empty() {
+                    let mut next = this.state.settings.read().clone();
+                    push_unique_exclude_names(&mut next.excluded_names, &raw);
+                    this.dialogs.selected_exclude_name = next.excluded_names.len().checked_sub(1);
+                    this.state.update_settings(next);
+                    this.dialogs.exclude_name_input.update(cx, |i, cx| i.set_text("", cx));
+                    cx.notify();
+                }
+            }))),
+    )
+    .child(div().pt(px(2.0)).text_size(px(11.0)).text_color(theme::text_muted()).child(s.lbl_common_presets))
+    .child(render_exclude_name_presets(settings, cx))
 }
 
 fn render_exclude_paths_card(
@@ -817,73 +1044,104 @@ fn render_exclude_paths_card(
     cx: &mut gpui::Context<MainWindow>,
 ) -> gpui::Div {
     let s = i18n::strings();
-    let active_paths = if settings.exclusions.is_empty() {
-        div()
-            .text_size(px(11.5))
-            .text_color(theme::text_muted())
-            .child(s.lbl_no_exclude_paths)
-            .into_any_element()
-    } else {
-        settings
-            .exclusions
-            .iter()
-            .enumerate()
-            .fold(div().flex().flex_wrap().gap(px(6.0)), |d, (ix, ex)| {
-                let label = ex.to_string_lossy().into_owned();
-                d.child(pill_toggle(
-                    format!("rm-exc-{ix}"),
-                    format!("{label} ✕"),
-                    true,
-                    cx.listener(move |this, _, _, cx| {
-                        let mut next = this.state.settings.read().clone();
-                        if ix < next.exclusions.len() {
-                            next.exclusions.remove(ix);
-                            this.state.update_settings(next);
+    let rows: Vec<String> = settings
+        .exclusions
+        .iter()
+        .map(|p| p.to_string_lossy().into_owned())
+        .collect();
+    let has_items = !rows.is_empty();
+    let can_remove = inputs
+        .selected_exclude_path
+        .is_some_and(|i| i < rows.len());
+    let listbox = render_exclude_listbox(
+        "excl-paths-listbox",
+        "ex-path-row",
+        &rows,
+        inputs.selected_exclude_path,
+        s.lbl_no_exclude_paths,
+        |win, ix, cx| {
+            win.dialogs.selected_exclude_path = Some(ix);
+            cx.notify();
+        },
+        remove_exclude_path_at,
+        cx,
+    );
+    let side_actions = div()
+        .w(px(84.0))
+        .flex_shrink_0()
+        .flex()
+        .flex_col()
+        .gap(px(6.0))
+        .child(list_side_button(
+            "browse-exc-path",
+            s.btn_browse_folder,
+            true,
+            cx.listener(|_, _, _, cx| {
+                let title = i18n::strings().sec_exclude_paths;
+                cx.spawn(async move |this, cx| {
+                    let picked = cx.background_executor().spawn(async move { pick_folder(title) }).await;
+                    if let Some(dir) = picked {
+                        let _ = this.update(cx, |win, cx| {
+                            let mut next = win.state.settings.read().clone();
+                            push_unique_exclude_path(&mut next.exclusions, dir);
+                            win.dialogs.selected_exclude_path = next.exclusions.len().checked_sub(1);
+                            win.state.update_settings(next);
                             cx.notify();
-                        }
-                    }),
-                ))
-            })
-            .into_any_element()
-    };
-
-    section_card(s.sec_exclude_paths)
-        .child(div().text_size(px(11.5)).text_color(theme::text_muted()).child(s.hint_exclude_paths))
-        .child(active_paths)
-        .child(
-            div()
-                .pt(px(4.0))
-                .flex()
-                .items_center()
-                .gap(px(6.0))
-                .child(flex_input_box(inputs.exclude_path_input.clone()))
-                .child(action_button("browse-exc-path", s.btn_browse_folder, false, cx.listener(|_, _, _, cx| {
-                    let title = i18n::strings().sec_exclude_paths;
-                    cx.spawn(async move |this, cx| {
-                        let picked = cx.background_executor().spawn(async move { pick_folder(title) }).await;
-                        if let Some(dir) = picked {
-                            let _ = this.update(cx, |win, cx| {
-                                let mut next = win.state.settings.read().clone();
-                                push_unique_exclude_path(&mut next.exclusions, dir);
-                                win.state.update_settings(next);
-                                cx.notify();
-                            });
-                        }
-                    })
-                    .detach();
-                })))
-                .child(action_button("add-exc-path", s.btn_add_exclude_path, true, cx.listener(|this, _, _, cx| {
-                    let raw = this.dialogs.exclude_path_input.read(cx).committed_text();
-                    let trimmed = raw.trim();
-                    if !trimmed.is_empty() {
-                        let mut next = this.state.settings.read().clone();
-                        push_unique_exclude_path(&mut next.exclusions, PathBuf::from(trimmed));
-                        this.state.update_settings(next);
-                        this.dialogs.exclude_path_input.update(cx, |i, cx| i.set_text("", cx));
-                        cx.notify();
+                        });
                     }
-                }))),
-        )
+                })
+                .detach();
+            }),
+        ))
+        .child(list_side_button(
+            "rm-sel-ex-path",
+            s.btn_remove_selected,
+            can_remove,
+            cx.listener(|this, _, _, cx| {
+                if let Some(ix) = this.dialogs.selected_exclude_path {
+                    remove_exclude_path_at(this, ix, cx);
+                }
+            }),
+        ))
+        .child(list_side_button(
+            "clr-ex-paths",
+            s.btn_clear_all,
+            has_items,
+            cx.listener(|this, _, _, cx| {
+                let mut next = this.state.settings.read().clone();
+                next.exclusions.clear();
+                this.dialogs.selected_exclude_path = None;
+                this.state.update_settings(next);
+                cx.notify();
+            }),
+        ));
+
+    section_card_with_badge(
+        s.sec_exclude_paths,
+        Some(i18n::fmt_list_count(settings.exclusions.len())),
+    )
+    .child(div().text_size(px(11.5)).text_color(theme::text_muted()).child(s.hint_exclude_paths))
+    .child(div().flex().items_start().gap(px(8.0)).child(listbox).child(side_actions))
+    .child(
+        div()
+            .pt(px(2.0))
+            .flex()
+            .items_center()
+            .gap(px(6.0))
+            .child(flex_input_box(inputs.exclude_path_input.clone()))
+            .child(action_button("add-exc-path", s.btn_add_exclude_path, true, cx.listener(|this, _, _, cx| {
+                let raw = this.dialogs.exclude_path_input.read(cx).committed_text();
+                let trimmed = raw.trim();
+                if !trimmed.is_empty() {
+                    let mut next = this.state.settings.read().clone();
+                    push_unique_exclude_path(&mut next.exclusions, PathBuf::from(trimmed));
+                    this.dialogs.selected_exclude_path = next.exclusions.len().checked_sub(1);
+                    this.state.update_settings(next);
+                    this.dialogs.exclude_path_input.update(cx, |i, cx| i.set_text("", cx));
+                    cx.notify();
+                }
+            }))),
+    )
 }
 
 fn render_tab_hotkeys(
@@ -1350,6 +1608,10 @@ fn render_updates_section(
 }
 
 fn section_card(title: &'static str) -> gpui::Div {
+    section_card_with_badge(title, None)
+}
+
+fn section_card_with_badge(title: &'static str, badge: Option<String>) -> gpui::Div {
     div()
         .p(px(12.0))
         .flex()
@@ -1361,11 +1623,56 @@ fn section_card(title: &'static str) -> gpui::Div {
         .bg(theme::surface_alt())
         .child(
             div()
-                .text_size(px(13.0))
-                .font_weight(FontWeight::SEMIBOLD)
-                .text_color(theme::text())
-                .child(title),
+                .flex()
+                .items_center()
+                .justify_between()
+                .gap(px(8.0))
+                .child(
+                    div()
+                        .text_size(px(13.0))
+                        .font_weight(FontWeight::SEMIBOLD)
+                        .text_color(theme::text())
+                        .child(title),
+                )
+                .when_some(badge, |d, b| {
+                    d.child(div().text_size(px(11.5)).text_color(theme::text_muted()).child(b))
+                }),
         )
+}
+
+fn list_side_button(
+    id: &'static str,
+    label: &'static str,
+    enabled: bool,
+    on_click: impl Fn(&ClickEvent, &mut Window, &mut gpui::App) + 'static,
+) -> AnyElement {
+    let base = div()
+        .id(id)
+        .w_full()
+        .h(px(26.0))
+        .px(px(8.0))
+        .flex()
+        .items_center()
+        .justify_center()
+        .rounded(theme::r_sm())
+        .border_1()
+        .text_size(px(12.0))
+        .font_weight(FontWeight::MEDIUM)
+        .child(label);
+    if enabled {
+        base.border_color(theme::border_strong())
+            .bg(theme::surface())
+            .text_color(theme::text())
+            .cursor(CursorStyle::PointingHand)
+            .hover(|s| s.bg(theme::row_hover()))
+            .on_click(on_click)
+            .into_any_element()
+    } else {
+        base.border_color(theme::border())
+            .bg(theme::surface_alt())
+            .text_color(theme::text_placeholder())
+            .into_any_element()
+    }
 }
 
 fn flex_input_box(entity: Entity<TextInput>) -> gpui::Div {
@@ -1394,4 +1701,35 @@ fn input_box(entity: Entity<TextInput>, width: f32) -> gpui::Div {
         .border_color(theme::border_strong())
         .bg(theme::bg())
         .child(entity)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{adjust_selection_after_remove, push_unique_exclude_names};
+
+    #[test]
+    fn adjusts_selection_after_row_removal() {
+        let mut sel = Some(1);
+        adjust_selection_after_remove(&mut sel, 1, 3);
+        assert_eq!(sel, Some(1));
+
+        let mut sel_last = Some(2);
+        adjust_selection_after_remove(&mut sel_last, 2, 2);
+        assert_eq!(sel_last, Some(1));
+
+        let mut sel_after = Some(3);
+        adjust_selection_after_remove(&mut sel_after, 1, 3);
+        assert_eq!(sel_after, Some(2));
+
+        let mut sel_empty = Some(0);
+        adjust_selection_after_remove(&mut sel_empty, 0, 0);
+        assert_eq!(sel_empty, None);
+    }
+
+    #[test]
+    fn dedups_semicolon_separated_exclude_names_case_insensitively() {
+        let mut list = vec!["node_modules".to_owned()];
+        push_unique_exclude_names(&mut list, "Temp;NODE_MODULES;*_cache;");
+        assert_eq!(list, vec!["node_modules", "Temp", "*_cache"]);
+    }
 }

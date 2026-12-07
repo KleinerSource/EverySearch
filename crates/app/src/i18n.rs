@@ -174,6 +174,8 @@ pub(crate) struct Strings {
     pub btn_browse_folder: &'static str,
     pub btn_add_exclude_path: &'static str,
     pub lbl_no_exclude_paths: &'static str,
+    pub btn_remove_selected: &'static str,
+    pub btn_clear_all: &'static str,
 
     // Settings -> Hotkeys shortcut reference
     pub sec_shortcut_ref: &'static str,
@@ -321,6 +323,8 @@ const EN: Strings = Strings {
     btn_browse_folder: "Browse…",
     btn_add_exclude_path: "+ Add Path",
     lbl_no_exclude_paths: "No folder paths excluded yet.",
+    btn_remove_selected: "Remove",
+    btn_clear_all: "Clear All",
 
     sec_shortcut_ref: "Built-in Keyboard Shortcuts",
     shortcut_ref_lines: "Space: Quick Look  ·  Ctrl+F / Ctrl+L: Focus search  ·  Enter: Open  ·  Ctrl+Enter: Reveal in Explorer\nCtrl+C: Copy path  ·  Ctrl+Shift+C: Copy file  ·  F5: Rebuild index  ·  Ctrl+± / 0: Preview zoom",
@@ -465,6 +469,8 @@ const ZH_CN: Strings = Strings {
     btn_browse_folder: "浏览…",
     btn_add_exclude_path: "+ 添加路径",
     lbl_no_exclude_paths: "暂未添加路径排除规则。",
+    btn_remove_selected: "移除",
+    btn_clear_all: "清空",
 
     sec_shortcut_ref: "内置快捷键一览",
     shortcut_ref_lines: "空格：快速预览  ·  Ctrl+F / Ctrl+L：聚焦搜索框  ·  Enter：打开  ·  Ctrl+Enter：定位目录\nCtrl+C：复制路径  ·  Ctrl+Shift+C：复制文件  ·  F5：重建索引  ·  Ctrl+± / 0：缩放预览",
@@ -694,6 +700,19 @@ pub(crate) fn fmt_archive_count(shown: usize, total: usize) -> String {
                 format!("显示前 {shown} 项（共 {total} 项）")
             }
         }
+    }
+}
+
+pub(crate) fn fmt_list_count(count: usize) -> String {
+    match active() {
+        ResolvedLang::En => {
+            if count == 1 {
+                "1 item".to_owned()
+            } else {
+                format!("{count} items")
+            }
+        }
+        ResolvedLang::ZhCn => format!("{count} 项"),
     }
 }
 

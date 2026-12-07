@@ -2,6 +2,12 @@
 
 All notable changes to EverySearch are documented in this file.
 
+## [0.4.1] - 2026-12-07
+
+### Changed
+- **Exclusions ListBox UI (`列表框`)**:
+  - Replaced inline exclusion pill tags in **Settings → Exclusions** (`按目录名称排除（全局生效）` and `按指定路径排除`) with classic Everything-style bordered scrollable list boxes (`列表框`) displaying one rule per row, item count badges, selected row highlight, inline `✕` removal, and right-hand `Remove` (`移除`) / `Clear All` (`清空`) / `Browse…` (`浏览…`) controls.
+
 ## [0.4.0] - 2026-12-07
 
 ### Added
