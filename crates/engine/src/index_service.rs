@@ -147,7 +147,7 @@ const DEFERRED_RETRY: Duration = Duration::from_millis(20);
 const PROGRESS_TICK: Duration = Duration::from_millis(400);
 /// Let changes settle before processing (saving a file is often create, write, rename).
 #[cfg(not(test))]
-const SETTLE: Duration = Duration::from_millis(300);
+const SETTLE: Duration = Duration::from_millis(120);
 #[cfg(test)]
 const SETTLE: Duration = Duration::from_millis(10);
 

@@ -2,6 +2,14 @@
 
 All notable changes to EverySearch are documented in this file.
 
+## [0.4.3] - 2026-12-07
+
+### Fixed
+- **Real-Time Live Index Refresh (`索引实时自动刷新`)**:
+  - Fired `on_change` (`UiEvent::IndexChanged`) immediately after live watcher/journal `drain()` batches record overlay changes, so file creations, edits, renames, and deletions update Main Window and Quick Launcher results live without manual `F5` rebuilds, and lowered settle debounce from `300ms` to `120ms`.
+  - Migrated Windows whole-drive recursive watching from `notify` to our native IOCP `winfs::DirWatcher` with `256 KB` local recursive change buffers and noise-reduced `TREE_FILTER` (eliminating `notify` polling & overflow stalls).
+  - Indexed subtree contents automatically when folders are newly created, moved in, or renamed under folder watch mode, added Pinyin matching support for live overlay additions in `search_all`, and preserved Quick Look preview zoom/page state when live updates keep the selected item.
+
 ## [0.4.2] - 2026-12-07
 
 ### Added & Fixed

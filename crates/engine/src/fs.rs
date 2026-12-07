@@ -369,34 +369,12 @@ fn watch_with(
     Ok(Box::new(guard))
 }
 
+#[cfg(not(windows))]
 fn forward(on_event: &WatchCallback, res: notify::Result<notify::Event>) {
     match res {
         Ok(event) if event.need_rescan() => on_event(WatchEvent::Rescan),
         Ok(event) => on_event(WatchEvent::Changed(event.paths)),
         Err(_) => on_event(WatchEvent::Rescan),
-    }
-}
-
-/// `ReadDirectoryChangesW` watcher that can report when its directory handle is closed.
-#[cfg(windows)]
-struct DirWatch {
-    watcher: Option<notify::ReadDirectoryChangesWatcher>,
-    /// The watcher's thread reports here once the handle is closed.
-    closed: std::sync::mpsc::Receiver<notify::windows::MetaEvent>,
-}
-
-#[cfg(windows)]
-impl crate::watches::Armed for DirWatch {
-    fn close(mut self: Box<Self>) {
-        const WAIT: std::time::Duration = std::time::Duration::from_secs(2);
-        drop(self.watcher.take());
-        let deadline = std::time::Instant::now() + WAIT;
-        while let Some(left) = deadline.checked_duration_since(std::time::Instant::now()) {
-            match self.closed.recv_timeout(left) {
-                Ok(notify::windows::MetaEvent::SingleWatchComplete) | Err(_) => break,
-                Ok(_) => {}
-            }
-        }
     }
 }
 
@@ -407,38 +385,19 @@ impl crate::watches::Armed for crate::winfs::DirWatcher {
     }
 }
 
-/// Single folders use Arke's own watcher ([`crate::winfs::DirWatcher`]: no polling, one thread
-/// for all of them, and a full change buffer asks for a relist). Whole trees for the search index
-/// stay on notify.
+/// Both single folders and whole trees use our native IOCP watcher ([`crate::winfs::DirWatcher`]:
+/// zero idle polling, large local tree buffers, and automatic overflow rescan reporting).
 #[cfg(windows)]
 fn arm_watcher(
     path: &Path,
     mode: notify::RecursiveMode,
     on_event: Arc<WatchCallback>,
 ) -> io::Result<Box<dyn crate::watches::Armed>> {
-    use notify::Watcher;
-    if mode == notify::RecursiveMode::NonRecursive {
-        let sink = crate::winfs::Sink::Paths(on_event);
-        return Ok(Box::new(crate::winfs::DirWatcher::start(
-            path, false, sink,
-        )?));
-    }
-    let (closed_tx, closed) = std::sync::mpsc::channel();
-    #[expect(
-        clippy::disallowed_types,
-        reason = "notify's own API takes a std mutex here"
-    )]
-    let handler: Arc<std::sync::Mutex<dyn notify::EventHandler>> = Arc::new(std::sync::Mutex::new(
-        move |res: notify::Result<notify::Event>| forward(&on_event, res),
-    ));
-    let mut watcher = notify::ReadDirectoryChangesWatcher::create(handler, closed_tx)
-        .map_err(io::Error::other)?;
-    // Can block on network paths, but this only runs on background threads.
-    watcher.watch(path, mode).map_err(io::Error::other)?;
-    Ok(Box::new(DirWatch {
-        watcher: Some(watcher),
-        closed,
-    }))
+    let recursive = mode == notify::RecursiveMode::Recursive;
+    let sink = crate::winfs::Sink::Paths(on_event);
+    Ok(Box::new(crate::winfs::DirWatcher::start(
+        path, recursive, sink,
+    )?))
 }
 
 #[cfg(not(windows))]

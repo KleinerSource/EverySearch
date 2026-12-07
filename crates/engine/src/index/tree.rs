@@ -411,7 +411,7 @@ impl Index {
 
     /// Node of `dir` (any letter case), if the index has its contents. With the children table it
     /// goes down from the root by name; without, one pass over the nodes up to `dir`'s.
-    pub(super) fn resolve(&self, dir: &Path, cancel: &AtomicBool) -> Option<u32> {
+    pub(crate) fn resolve(&self, dir: &Path, cancel: &AtomicBool) -> Option<u32> {
         let (root, rel) = self
             .roots
             .iter()

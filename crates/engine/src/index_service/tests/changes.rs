@@ -278,3 +278,122 @@ fn lost_watch_events_soon_after_a_rebuild_are_caught_up_later() {
     });
     assert_eq!(svc.last_rebuild(), Some(Rebuild::WatchOverflow));
 }
+
+#[test]
+fn live_watch_changes_invoke_on_change_callback() {
+    use std::sync::atomic::AtomicUsize;
+
+    let fs = FakeFs::new();
+    let me = Path::new(r"C:\Users\me");
+    fs.insert_dir(
+        me,
+        vec![Entry::new("initial.txt", EntryKind::File, 1, None, 0)],
+    );
+    let changes = Arc::new(AtomicUsize::new(0));
+    let cb_count = Arc::clone(&changes);
+    let svc = IndexService::start(Arc::clone(&fs) as Arc<dyn Fs>, opts(None), move || {
+        cb_count.fetch_add(1, Ordering::SeqCst);
+    });
+    wait("index built", || ready(&svc));
+    let baseline = changes.load(Ordering::SeqCst);
+
+    fs.add_file(me, "live-new.txt", 42);
+    fs.emit(
+        Path::new(r"C:\"),
+        &WatchEvent::Changed(vec![me.join("live-new.txt")]),
+    );
+    wait("on_change fired for add", || {
+        changes.load(Ordering::SeqCst) > baseline
+    });
+    assert_eq!(found(&svc, "live-new"), [r"C:\Users\me\live-new.txt"]);
+
+    let after_add = changes.load(Ordering::SeqCst);
+    fs.remove(me, "live-new.txt");
+    fs.emit(
+        Path::new(r"C:\"),
+        &WatchEvent::Changed(vec![me.join("live-new.txt")]),
+    );
+    wait("on_change fired for delete", || {
+        changes.load(Ordering::SeqCst) > after_add
+    });
+    assert!(found(&svc, "live-new").is_empty());
+
+    let after_del = changes.load(Ordering::SeqCst);
+    fs.emit(
+        Path::new(r"C:\"),
+        &WatchEvent::Changed(vec![PathBuf::from(r"C:\$Recycle.Bin\S-1\junk.txt")]),
+    );
+    std::thread::sleep(Duration::from_millis(50));
+    assert_eq!(changes.load(Ordering::SeqCst), after_del);
+}
+
+#[test]
+fn renamed_folder_in_watch_mode_indexes_children_and_removes_old() {
+    let fs = FakeFs::new();
+    let base = Path::new(r"C:\work");
+    let old_dir = base.join("old_dir");
+    let new_dir = base.join("new_dir");
+    fs.insert_dir(base, vec![Entry::new("old_dir", EntryKind::Dir, 0, None, 0)]);
+    fs.insert_dir(
+        &old_dir,
+        vec![Entry::new("inside.txt", EntryKind::File, 10, None, 0)],
+    );
+    let svc = IndexService::start(Arc::clone(&fs) as Arc<dyn Fs>, opts(None), || {});
+    wait("index built", || ready(&svc));
+    assert_eq!(found(&svc, "inside"), [r"C:\work\old_dir\inside.txt"]);
+
+    // Folder rename emitted by ReadDirectoryChangesW passes moved_in=false with both paths.
+    fs.remove_dir(&old_dir);
+    fs.add_entry(base, Entry::new("new_dir", EntryKind::Dir, 0, None, 0));
+    fs.insert_dir(
+        &new_dir,
+        vec![Entry::new("inside.txt", EntryKind::File, 10, None, 0)],
+    );
+    fs.emit(
+        Path::new(r"C:\"),
+        &WatchEvent::Changed(vec![old_dir, new_dir]),
+    );
+    wait("renamed folder child indexed", || {
+        found(&svc, "inside") == [r"C:\work\new_dir\inside.txt"]
+    });
+}
+
+#[test]
+fn overlay_chinese_file_matches_pinyin_in_search_all() {
+    let fs = FakeFs::new();
+    let docs = Path::new(r"C:\docs");
+    fs.insert_dir(docs, vec![]);
+    let svc = IndexService::start(Arc::clone(&fs) as Arc<dyn Fs>, opts(None), || {});
+    wait("index built", || ready(&svc));
+
+    fs.add_file(docs, "测试报告.docx", 128);
+    fs.emit(
+        Path::new(r"C:\"),
+        &WatchEvent::Changed(vec![docs.join("测试报告.docx")]),
+    );
+    wait("overlay chinese file searchable", || {
+        !found(&svc, "测试报告").is_empty()
+    });
+
+    let mods = crate::query::QueryModifiers {
+        pinyin: true,
+        ..crate::query::QueryModifiers::default()
+    };
+    let cancel = AtomicBool::new(false);
+    let macros = std::collections::HashMap::new();
+    let res = svc.search_all(
+        "csbg",
+        Clock::default(),
+        mods,
+        crate::query::OrPrecedence::OrTighter,
+        &macros,
+        crate::sort::SortSpec::default(),
+        false,
+        &cancel,
+    );
+    assert!(res.as_ref().is_some_and(|r| r.len() == 1));
+    assert!(
+        res.as_ref()
+            .is_some_and(|r| r.overlay_hits.iter().any(|h| h.name == "测试报告.docx"))
+    );
+}

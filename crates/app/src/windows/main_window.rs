@@ -313,6 +313,7 @@ impl MainWindow {
                 return;
             }
             let _ = this.update(cx, |win, cx| {
+                let prev_path = win.selected_item.as_ref().map(|i| i.path.clone());
                 win.results = res;
                 win.last_elapsed_ms = elapsed_ms;
                 if win.results.is_empty() {
@@ -326,9 +327,13 @@ impl MainWindow {
                     win.selected_row = keep;
                     if let Some(r) = keep {
                         win.selected_item = win.results.resolve_row(r);
-                        win.quick_look_pdf_page = 0;
-                        win.quick_look_zoom = 1.0;
-                        win.request_current_preview(cx);
+                        let same_item = prev_path.is_some()
+                            && win.selected_item.as_ref().map(|i| &i.path) == prev_path.as_ref();
+                        if !same_item {
+                            win.quick_look_pdf_page = 0;
+                            win.quick_look_zoom = 1.0;
+                            win.request_current_preview(cx);
+                        }
                     }
                 }
                 cx.notify();

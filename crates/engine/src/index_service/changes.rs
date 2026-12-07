@@ -206,6 +206,7 @@ impl Shared {
                 }
                 same
             });
+            let seq_before = self.overlay.lock().seq();
             // Folders that changed: the old contents of a folder replaced at the same path aren't
             // reported (their records name a parent that's gone), so these are compared with the
             // index once the batch is in.
@@ -237,7 +238,15 @@ impl Shared {
                 if entry.is_dir_like() && self.rules.excludes_name(&entry.sort_key) {
                     continue;
                 }
-                let walk = moved_in
+                let is_unindexed_dir = descends_into(&entry)
+                    && !self.rules.excludes_path(&path)
+                    && !self.overlay.lock().contains_added(&path)
+                    && self
+                        .index
+                        .read()
+                        .as_ref()
+                        .is_some_and(|idx| idx.resolve(&path, &self.stopped).is_none());
+                let walk = (moved_in || is_unindexed_dir)
                     && descends_into(&entry)
                     && !self.rules.excludes_path(&path);
                 self.overlay
@@ -252,7 +261,13 @@ impl Shared {
             }
             self.forget_what_is_gone(&dirs, &listed);
             self.drop_needless_removals();
-            let recorded = self.overlay.lock().len();
+            let (seq_after, recorded) = {
+                let overlay = self.overlay.lock();
+                (overlay.seq(), overlay.len())
+            };
+            if seq_after != seq_before {
+                (self.on_change)();
+            }
             if recorded > OVERLAY_MAX {
                 self.request_build(Rebuild::OverlayFull(recorded));
             }

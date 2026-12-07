@@ -249,6 +249,12 @@ impl Index {
                         full_str.bytes().filter(|&b| b == b'\\' || b == b'/').count(),
                     )
                     .unwrap_or(u16::MAX);
+                    let sp_owned: Vec<String> = if crate::pinyin::has_han(&hit.name) {
+                        crate::pinyin::spellings(&hit.name)
+                    } else {
+                        Vec::new()
+                    };
+                    let sp_refs: Vec<&str> = sp_owned.iter().map(String::as_str).collect();
                     query.expr.matches_item(&ItemView {
                         name: &hit.name,
                         full_path: &|| full_str.clone(),
@@ -260,7 +266,7 @@ impl Index {
                         attrs: hit.attrs,
                         is_empty: &|| !hit.is_dir && hit.size == 0,
                         is_root: path.parent().is_none(),
-                        spellings: &[],
+                        spellings: &sp_refs,
                     })
                 };
                 if passes {

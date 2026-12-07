@@ -60,6 +60,9 @@ use crate::fs::{Change, ChangeCallback, ChangeEvent, SizeItem, WatchCallback, Wa
 /// read is pending; 64 KB (about 1,500 changes with short names, about 600 extended records) is
 /// the most a network share accepts.
 const BUF_BYTES: usize = 64 * 1024;
+/// Larger kernel change buffer (256 KB) for recursive whole-drive local watches to prevent
+/// buffer overflows during bursts.
+const LOCAL_TREE_BUF_BYTES: usize = 256 * 1024;
 /// How long [`DirWatcher::close`] waits for the handle to be closed.
 const CLOSE_WAIT: Duration = Duration::from_secs(2);
 /// Name surrogate bit of a reparse tag: symlinks and junctions (std treats these as links).
@@ -73,6 +76,15 @@ const FILTER: FILE_NOTIFY_CHANGE = FILE_NOTIFY_CHANGE(
         | FILE_NOTIFY_CHANGE_LAST_WRITE.0
         | FILE_NOTIFY_CHANGE_CREATION.0
         | FILE_NOTIFY_CHANGE_SECURITY.0,
+);
+/// Recursive whole-drive index filter (excludes noisy security/ACL churn).
+const TREE_FILTER: FILE_NOTIFY_CHANGE = FILE_NOTIFY_CHANGE(
+    FILE_NOTIFY_CHANGE_FILE_NAME.0
+        | FILE_NOTIFY_CHANGE_DIR_NAME.0
+        | FILE_NOTIFY_CHANGE_ATTRIBUTES.0
+        | FILE_NOTIFY_CHANGE_SIZE.0
+        | FILE_NOTIFY_CHANGE_LAST_WRITE.0
+        | FILE_NOTIFY_CHANGE_CREATION.0,
 );
 /// Completion key of a port's own wake-ups ([`Port::send`]); watches get keys from 1 up.
 const COMMAND_KEY: usize = 0;
@@ -247,12 +259,18 @@ impl DirWatcher {
     pub(crate) fn start(path: &Path, recursive: bool, sink: Sink) -> io::Result<Self> {
         static NEXT_KEY: AtomicUsize = AtomicUsize::new(COMMAND_KEY + 1);
         let dir = open_dir(path)?;
-        let port = Port::get(is_network(path))?;
+        let net = is_network(path);
+        let port = Port::get(net)?;
         let key = NEXT_KEY.fetch_add(1, Ordering::Relaxed);
         // SAFETY: both handles are alive; reads on `dir` now complete to the port under `key`.
         unsafe { CreateIoCompletionPort(*dir.0, Some(*port.handle.0), key, 0) }?;
         let (done_tx, done) = flume::bounded(1);
         let (ready_tx, ready) = flume::bounded(1);
+        let buf_bytes = if recursive && !net {
+            LOCAL_TREE_BUF_BYTES
+        } else {
+            BUF_BYTES
+        };
         let slot = Slot {
             records: Records::first(&sink, path),
             key,
@@ -261,7 +279,7 @@ impl DirWatcher {
             recursive,
             sink,
             overlapped: Box::default(),
-            buf: vec![0u32; BUF_BYTES / 4],
+            buf: vec![0u32; buf_bytes / 4],
             pending: false,
             stopping: false,
             done: done_tx,
@@ -502,6 +520,8 @@ impl Slot {
     fn issue(&mut self) -> windows::core::Result<()> {
         *self.overlapped = OVERLAPPED::default();
         let buf = self.buf.as_mut_ptr().cast();
+        let buf_len = u32::try_from(self.buf.len() * 4).unwrap_or(BUF_BYTES as u32);
+        let filter = if self.recursive { TREE_FILTER } else { FILTER };
         let overlapped: *mut OVERLAPPED = &raw mut *self.overlapped;
         let issued = match self.records {
             // SAFETY: `buf` and `overlapped` stay allocated until the read completes (`pending`).
@@ -509,9 +529,9 @@ impl Slot {
                 ReadDirectoryChangesW(
                     *self.dir.0,
                     buf,
-                    BUF_BYTES as u32,
+                    buf_len,
                     self.recursive,
-                    FILTER,
+                    filter,
                     None,
                     Some(overlapped),
                     None,
@@ -524,9 +544,9 @@ impl Slot {
                     let ok = read(
                         *self.dir.0,
                         buf,
-                        BUF_BYTES as u32,
+                        buf_len,
                         i32::from(self.recursive),
-                        FILTER.0,
+                        filter.0,
                         std::ptr::null_mut(),
                         overlapped,
                         std::ptr::null(),

@@ -25,6 +25,11 @@ impl Overlay {
         self.len() == 0
     }
 
+    /// True if `path` currently has a pending added/updated entry in the overlay.
+    pub(crate) fn contains_added(&self, path: &Path) -> bool {
+        self.added.contains_key(path)
+    }
+
     /// Current sequence number (taken when a rebuild starts, then passed to
     /// [`Overlay::prune_before`]).
     pub const fn seq(&self) -> u64 {
