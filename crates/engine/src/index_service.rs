@@ -179,8 +179,10 @@ pub struct IndexOptions {
     /// Read the saved index only: no watching, no walking (avoids waking a NAS that hasn't been
     /// opened yet).
     pub passive: bool,
-    /// User-excluded folders (the folder itself is findable, its contents are not indexed).
+    /// User-excluded folders (exact paths or path wildcards; the folder stays findable, its contents are not indexed).
     pub excluded: Vec<PathBuf>,
+    /// User-excluded folder names or wildcards (omitted along with contents at any depth).
+    pub excluded_names: Vec<String>,
     /// Stop walking past this many items (network locations); `None` for no limit.
     pub max_items: Option<usize>,
     /// Rewalks list again only the folders that may have changed since the last one (see
@@ -193,6 +195,7 @@ impl IndexOptions {
         BuildRules {
             skip_build_dirs: self.skip_build_dirs,
             excluded: self.excluded.clone(),
+            excluded_names: self.excluded_names.clone(),
             max_items: self.max_items,
         }
     }

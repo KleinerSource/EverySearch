@@ -111,6 +111,7 @@ struct NetworkIndexEntry {
     unc_target: Option<String>,
     skip_build_dirs: bool,
     exclusions: Vec<PathBuf>,
+    excluded_names: Vec<String>,
     online: bool,
     service: Arc<IndexService>,
 }
@@ -234,7 +235,8 @@ impl AppState {
             can_build: Arc::new(can_build_now),
             skip_build_dirs: settings.skip_build_dirs,
             passive: false,
-            excluded: settings.exclusions.clone(),
+            excluded: settings.effective_excluded_paths(),
+            excluded_names: settings.effective_excluded_names(),
             max_items: None,
             incremental: false,
         };
@@ -321,7 +323,8 @@ impl AppState {
         let detected = self.detected_volumes.read().clone();
         let wanted = Self::effective_network_roots(&settings, &detected);
         let skip_build = settings.skip_build_dirs;
-        let exclusions = settings.exclusions;
+        let exclusions = settings.effective_excluded_paths();
+        let excluded_names = settings.effective_excluded_names();
 
         let mut missing = Vec::new();
         {
@@ -336,6 +339,7 @@ impl AppState {
                             == unc.as_deref().map(str::to_ascii_lowercase)
                         && entry.skip_build_dirs == skip_build
                         && entry.exclusions == exclusions
+                        && entry.excluded_names == excluded_names
                 })
             });
 
@@ -358,6 +362,7 @@ impl AppState {
         for (root, unc_target) in missing {
             let weak = Arc::downgrade(self);
             let exclusions_cloned = exclusions.clone();
+            let excluded_names_cloned = excluded_names.clone();
             let _ = std::thread::Builder::new()
                 .name("everysearch-net-init".into())
                 .spawn(move || {
@@ -381,6 +386,7 @@ impl AppState {
                         skip_build_dirs: skip_build,
                         passive: !reachable,
                         excluded: exclusions_cloned.clone(),
+                        excluded_names: excluded_names_cloned.clone(),
                         max_items: Some(NET_MAX_ITEMS),
                         incremental: true,
                     };
@@ -402,6 +408,7 @@ impl AppState {
                                 unc_target,
                                 skip_build_dirs: skip_build,
                                 exclusions: exclusions_cloned,
+                                excluded_names: excluded_names_cloned,
                                 online: reachable,
                                 service: svc,
                             });
@@ -588,14 +595,15 @@ impl AppState {
     pub(crate) fn update_settings(self: &Arc<Self>, next: Settings) {
         let (reload_local, reload_net, saved) = {
             let mut cur = self.settings.write();
-            let local_changed = cur.volumes != next.volumes
+            let excl_changed = cur.enable_exclusions != next.enable_exclusions
                 || cur.exclusions != next.exclusions
+                || cur.excluded_names != next.excluded_names
                 || cur.skip_build_dirs != next.skip_build_dirs;
+            let local_changed = cur.volumes != next.volumes || excl_changed;
             let net_changed = cur.auto_index_network != next.auto_index_network
                 || cur.network_volumes != next.network_volumes
                 || cur.disabled_network_volumes != next.disabled_network_volumes
-                || cur.exclusions != next.exclusions
-                || cur.skip_build_dirs != next.skip_build_dirs;
+                || excl_changed;
             *cur = next;
             cur.save_default();
             (local_changed, net_changed, cur.clone())

@@ -227,6 +227,7 @@ fn exclusion_rules_compare_paths_loosely() {
     let rules = BuildRules {
         skip_build_dirs: false,
         excluded: vec![PathBuf::from(r"D:\Media\"), PathBuf::from(r"E:\")],
+        excluded_names: Vec::new(),
         max_items: None,
     };
     assert!(rules.is_inside_excluded(Path::new(r"d:\media\a.mp4")));
@@ -237,10 +238,89 @@ fn exclusion_rules_compare_paths_loosely() {
     let same = BuildRules {
         skip_build_dirs: true,
         excluded: vec![PathBuf::from(r"e:\"), PathBuf::from(r"d:\media")],
+        excluded_names: Vec::new(),
         max_items: None,
     };
     assert_eq!(rules.fingerprint(), same.fingerprint());
     assert_ne!(rules.fingerprint(), 0);
+}
+
+#[test]
+fn excluded_names_and_wildcards_omit_folders_everywhere() {
+    let (_, cache, _tmp) = temp_cache("excluded-names");
+    let fs = FakeFs::new();
+    fs.insert_dir(
+        r"C:\",
+        vec![
+            Entry::new("Proj", EntryKind::Dir, 0, None, 0),
+            Entry::new("Temp_Cache", EntryKind::Dir, 0, None, 0),
+        ],
+    );
+    fs.insert_dir(
+        r"C:\Proj",
+        vec![
+            Entry::new("src", EntryKind::Dir, 0, None, 0),
+            Entry::new("node_modules", EntryKind::Dir, 0, None, 0),
+        ],
+    );
+    fs.insert_dir(
+        r"C:\Proj\src",
+        vec![Entry::new("main.rs", EntryKind::File, 10, None, 0)],
+    );
+    fs.insert_dir(
+        r"C:\Proj\node_modules",
+        vec![Entry::new("pkg.js", EntryKind::File, 10, None, 0)],
+    );
+    fs.insert_dir(
+        r"C:\Temp_Cache",
+        vec![Entry::new("blob.tmp", EntryKind::File, 10, None, 0)],
+    );
+
+    let with_names = |names: &[&str]| IndexOptions {
+        excluded_names: names.iter().map(|s| (*s).to_owned()).collect(),
+        ..opts(Some(cache.clone()))
+    };
+
+    {
+        let svc = IndexService::start(
+            Arc::clone(&fs) as Arc<dyn Fs>,
+            with_names(&["NODE_MODULES", "*_cache"]),
+            || {},
+        );
+        wait("index built", || ready(&svc));
+        assert_eq!(found(&svc, "main.rs"), [r"C:\Proj\src\main.rs"]);
+        assert!(found(&svc, "node_modules").is_empty());
+        assert!(found(&svc, "pkg.js").is_empty());
+        assert!(found(&svc, "temp_cache").is_empty());
+        assert!(found(&svc, "blob.tmp").is_empty());
+
+        fs.add_file(Path::new(r"C:\Proj\node_modules"), "live.js", 5);
+        fs.add_file(Path::new(r"C:\Proj\src"), "lib.rs", 5);
+        fs.emit(
+            Path::new(r"C:\"),
+            &WatchEvent::Changed(vec![
+                PathBuf::from(r"C:\Proj\node_modules\live.js"),
+                PathBuf::from(r"C:\Proj\src\lib.rs"),
+            ]),
+        );
+        wait("live lib.rs", || !found(&svc, "lib.rs").is_empty());
+        assert!(found(&svc, "live.js").is_empty());
+    }
+
+    let rules = BuildRules {
+        skip_build_dirs: false,
+        excluded: vec![PathBuf::from(r"C:\Users\*\AppData\Temp")],
+        excluded_names: vec!["node_modules".into()],
+        max_items: None,
+    };
+    assert!(rules.is_inside_excluded(Path::new(r"C:\Users\Alice\AppData\Temp\a.log")));
+    assert!(rules.is_inside_excluded(Path::new(r"C:\Any\node_modules\x")));
+    assert_ne!(rules.fingerprint(), 0);
+
+    // Removing name exclusions invalidates cache and finds previously skipped items.
+    let svc = IndexService::start(fs, with_names(&[]), || {});
+    wait("rebuilt without names", || found(&svc, "pkg.js").len() == 1);
+    drop(svc);
 }
 
 /// Tight resources (`can_build` says no): no walk, status shows deferred; catches up once

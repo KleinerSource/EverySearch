@@ -392,32 +392,69 @@ impl IndexHit {
     }
 }
 
+/// Iterative case-insensitive wildcard matcher (`*` matches 0+ chars, `?` matches 1 char).
+pub(crate) fn glob_match_lower(pattern: &str, text: &str) -> bool {
+    let p: Vec<char> = pattern.chars().collect();
+    let t: Vec<char> = text.chars().collect();
+    let (mut p_idx, mut t_idx) = (0usize, 0usize);
+    let (mut star_pos, mut match_start) = (None::<usize>, 0usize);
+    while t_idx < t.len() {
+        if p_idx < p.len() && (p[p_idx] == '?' || p[p_idx] == t[t_idx]) {
+            p_idx += 1;
+            t_idx += 1;
+        } else if p_idx < p.len() && p[p_idx] == '*' {
+            star_pos = Some(p_idx);
+            p_idx += 1;
+            match_start = t_idx;
+        } else if let Some(sp) = star_pos {
+            p_idx = sp + 1;
+            match_start += 1;
+            t_idx = match_start;
+        } else {
+            return false;
+        }
+    }
+    while p_idx < p.len() && p[p_idx] == '*' {
+        p_idx += 1;
+    }
+    p_idx == p.len()
+}
+
 /// What to skip while building.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct BuildRules {
     /// Don't enter build output and package cache folders (see [`is_build_dir`]).
     pub skip_build_dirs: bool,
-    /// User-excluded folders: the folder itself is findable, its contents are not indexed.
+    /// User-excluded folder paths or path wildcards: the folder itself stays findable, its contents are not indexed.
     pub excluded: Vec<PathBuf>,
+    /// Everything-style folder-name patterns (exact name or `*`/`?` wildcards, e.g. `node_modules`, `*_cache`):
+    /// matching folders and all their contents are completely omitted at any depth.
+    pub excluded_names: Vec<String>,
     /// Stop entering folders once the index holds this many items (network shares, which can be
     /// far larger than anyone searches); `None` for no limit.
     pub max_items: Option<usize>,
 }
 
 impl BuildRules {
+    /// Returns `true` when any path or folder-name exclusion is active.
+    pub fn has_exclusions(&self) -> bool {
+        !self.excluded.is_empty()
+            || self.excluded_names.iter().any(|n| !n.trim().is_empty())
+    }
+
     /// Fingerprint of the exclusion list, stored in the saved index so changing the list
     /// invalidates it. 0 when nothing is excluded (also what older saves have).
-    ///
-    /// Hashes the folders' [`crate::path::key`]s, so a change to the key that changes them
-    /// rebuilds the index once. Keys of the usual `C:\Folder` exclusions came out the same under
-    /// the old index key (lowercase, trailing separators trimmed); only an exclusion saved with
-    /// `/`, a `\\?\` prefix, as a remote URL or as a bare drive (`E:`, made `E:\` by the settings
-    /// migration) hashes differently now.
     pub fn fingerprint(&self) -> u32 {
-        if self.excluded.is_empty() {
+        if !self.has_exclusions() {
             return 0;
         }
         let mut keys: Vec<String> = self.excluded.iter().map(|p| path_key(p)).collect();
+        for pat in &self.excluded_names {
+            let norm = pat.trim().to_lowercase();
+            if !norm.is_empty() {
+                keys.push(format!("name:{norm}"));
+            }
+        }
         keys.sort();
         keys.dedup();
         // Each key with a NUL after it, so `ab`,`c` and `a`,`bc` differ.
@@ -428,33 +465,76 @@ impl BuildRules {
         ((hash ^ (hash >> 31) ^ (hash >> 62)) as u32 & 0x7FFF_FFFF).max(1)
     }
 
-    /// Whether this folder is one the user excluded (not entered).
-    fn excludes(&self, dir: &Path) -> bool {
+    /// Whether a directory with lowercase leaf name `name_lower` matches [`Self::excluded_names`].
+    pub fn excludes_name(&self, name_lower: &str) -> bool {
+        self.excluded_names.iter().any(|raw| {
+            let pat = raw.trim().to_lowercase();
+            if pat.is_empty() {
+                return false;
+            }
+            if pat.contains(['*', '?']) {
+                glob_match_lower(&pat, name_lower)
+            } else {
+                pat == name_lower
+            }
+        })
+    }
+
+    /// Whether this folder path matches [`Self::excluded`] (not entered).
+    pub(crate) fn excludes_path(&self, dir: &Path) -> bool {
         !self.excluded.is_empty() && {
             let key = path_key(dir);
-            self.excluded.iter().any(|e| path_key(e) == key)
+            self.excluded.iter().any(|e| {
+                let ek = path_key(e);
+                if ek.contains(['*', '?']) {
+                    glob_match_lower(&ek, &key)
+                } else {
+                    ek == key
+                }
+            })
         }
     }
 
-    /// Whether the path is inside an excluded folder (the folder itself doesn't count); decides
-    /// whether watch or journal changes are recorded.
+    /// Whether the path is inside an excluded folder; decides whether watch or journal changes
+    /// are recorded.
     pub fn is_inside_excluded(&self, path: &Path) -> bool {
         self.excluded_folder_of(path).is_some()
     }
 
     /// The excluded folder the path is inside ([`Self::is_inside_excluded`]).
-    pub fn excluded_folder_of(&self, path: &Path) -> Option<&Path> {
-        if self.excluded.is_empty() {
+    pub fn excluded_folder_of(&self, path: &Path) -> Option<PathBuf> {
+        if !self.excluded.is_empty() {
+            let key = path_key(path);
+            for e in &self.excluded {
+                let ek = path_key(e);
+                if !ek.contains(['*', '?']) && key != ek && crate::path::key_within(&key, &ek) {
+                    return Some(e.clone());
+                }
+            }
+        }
+        let has_wild_paths = self
+            .excluded
+            .iter()
+            .any(|e| e.to_string_lossy().contains(['*', '?']));
+        let has_names = self.excluded_names.iter().any(|n| !n.trim().is_empty());
+        if !has_wild_paths && !has_names {
             return None;
         }
-        let key = path_key(path);
-        self.excluded
-            .iter()
-            .find(|e| {
-                let e = path_key(e);
-                key != e && crate::path::key_within(&key, &e)
-            })
-            .map(PathBuf::as_path)
+        let parts: Vec<_> = path.components().collect();
+        let mut prefix = PathBuf::new();
+        for part in parts.iter().take(parts.len().saturating_sub(1)) {
+            prefix.push(part);
+            if has_names {
+                let name_lower = part.as_os_str().to_string_lossy().to_lowercase();
+                if self.excludes_name(&name_lower) {
+                    return Some(prefix);
+                }
+            }
+            if has_wild_paths && self.excludes_path(&prefix) {
+                return Some(prefix);
+            }
+        }
+        None
     }
 }
 

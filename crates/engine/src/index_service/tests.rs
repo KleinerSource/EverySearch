@@ -34,6 +34,7 @@ fn opts(cache: Option<PathBuf>) -> IndexOptions {
         skip_build_dirs: false,
         passive: false,
         excluded: Vec::new(),
+        excluded_names: Vec::new(),
         max_items: None,
         incremental: false,
     }

@@ -12,6 +12,7 @@ use super::{
     MOVED_IN_MAX, NEEDLESS_REMOVALS_EVERY, OVERLAY_MAX, RESCAN_MIN_GAP, Rebuild, SETTLE, Shared,
     spawn,
 };
+use crate::entry::EntryKind;
 use crate::fs::WatchEvent;
 use crate::index::{Seen, descends_into, is_indexable};
 
@@ -130,7 +131,7 @@ impl Shared {
     /// changes aren't recorded.
     fn skipped_folder_of(&self, path: &Path) -> Option<PathBuf> {
         self.build_dir_of(path)
-            .or_else(|| self.rules.excluded_folder_of(path).map(Path::to_path_buf))
+            .or_else(|| self.rules.excluded_folder_of(path))
     }
 
     /// Takes possibly changed paths and stats them in the background. A change inside a folder
@@ -233,7 +234,12 @@ impl Shared {
                     }
                     None => path,
                 };
-                let walk = moved_in && descends_into(&entry);
+                if entry.is_dir_like() && self.rules.excludes_name(&entry.sort_key) {
+                    continue;
+                }
+                let walk = moved_in
+                    && descends_into(&entry)
+                    && !self.rules.excludes_path(&path);
                 self.overlay
                     .lock()
                     .record(path.clone(), Some(Seen::of(&entry)));
@@ -349,7 +355,10 @@ impl Shared {
                     return false;
                 }
                 let path = dir.join(&*entry.name);
-                if descends_into(&entry) {
+                if entry.kind == EntryKind::Dir && self.rules.excludes_name(&entry.sort_key) {
+                    continue;
+                }
+                if descends_into(&entry) && !self.rules.excludes_path(&path) {
                     stack.push(path.clone());
                     dirs.push(path.clone());
                 }

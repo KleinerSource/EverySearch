@@ -238,6 +238,7 @@ fn listed_skipping(fs: &FakeFs) -> Index {
         &BuildRules {
             skip_build_dirs: true,
             excluded: vec![PathBuf::from(r"C:\w\vm")],
+            excluded_names: Vec::new(),
             max_items: None,
         },
         &list,
@@ -357,6 +358,7 @@ fn skipped_folders_are_counted_from_the_listing() {
         &BuildRules {
             skip_build_dirs: true,
             excluded: vec![PathBuf::from(r"C:\w\vm")],
+            excluded_names: Vec::new(),
             max_items: None,
         },
         &|_, _| Err(io::ErrorKind::Unsupported.into()),

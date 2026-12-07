@@ -2,6 +2,14 @@
 
 All notable changes to EverySearch are documented in this file.
 
+## [0.3.0] - 2026-12-07
+
+### Added
+- **Everything-Style Folder Exclusions**:
+  - **Exclude by Folder Name / Wildcard**: Added `excluded_names` rules (supporting `;`-delimited batch input and `*`/`?` wildcards such as `node_modules;Temp;*_cache`), skipping matching directories and their entire subtrees across directory walking, direct NTFS `$MFT` import, index merge, and live watch/journal updates, with cache invalidation fingerprinting.
+  - **Exclude by Path / Wildcard & Folder Picker**: Extended path exclusions (`excluded`) to support path wildcards (`C:\Users\*\AppData\Local\Temp`), added a master `enable_exclusions` toggle, one-click common presets, and a native Windows `IFileOpenDialog` folder browser (`Browse…` / `浏览…`).
+- **Categorized Tabbed Settings UI**: Reorganized Settings into 6 clean navigation tabs (`General` / `常规与外观`, `Drives & Network` / `驱动器与网络盘`, `Exclusions` / `目录排除`, `Hotkeys` / `快捷键`, `Index Service` / `后台服务`, `Updates` / `版本与更新`), with direct status-bar shortcuts to Updates and Network Drives.
+
 ## [0.2.0] - 2026-12-07
 
 ### Added

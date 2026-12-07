@@ -29,7 +29,7 @@ use crate::settings::ColumnWidths;
 use crate::state::{AppState, UiEvent, extract_content_needle};
 use crate::update::UpdateStatus;
 use crate::windows::dialogs::{
-    ActiveDialog, DialogInputs, render_filter_manager_modal, render_settings_modal,
+    ActiveDialog, DialogInputs, SettingsTab, render_filter_manager_modal, render_settings_modal,
 };
 use crate::windows::preview_pane::render_preview_pane;
 use crate::windows::result_table::{RowCallbacks, render_header, render_rows};
@@ -111,6 +111,7 @@ pub(crate) struct MainWindow {
     selected_row: Option<usize>,
     selected_item: Option<ResolvedItem>,
     pub(crate) active_dialog: ActiveDialog,
+    pub(crate) settings_tab: SettingsTab,
     pub(crate) dialogs: DialogInputs,
     search_gen: Arc<AtomicU64>,
     cancel_search: Arc<AtomicBool>,
@@ -168,6 +169,7 @@ impl MainWindow {
             selected_row: None,
             selected_item: None,
             active_dialog: ActiveDialog::None,
+            settings_tab: SettingsTab::General,
             dialogs,
             search_gen: Arc::new(AtomicU64::new(0)),
             cancel_search: Arc::new(AtomicBool::new(false)),
@@ -624,7 +626,9 @@ impl Render for MainWindow {
 
         let modal = match self.active_dialog {
             ActiveDialog::None => None,
-            ActiveDialog::Settings => Some(render_settings_modal(&self.state, &self.dialogs, cx)),
+            ActiveDialog::Settings => {
+                Some(render_settings_modal(&self.state, &self.dialogs, self.settings_tab, cx))
+            }
             ActiveDialog::FilterManager => {
                 let cur_q = self.search_input.read(cx).committed_text();
                 Some(render_filter_manager_modal(
@@ -831,6 +835,7 @@ impl Render for MainWindow {
                                     .text_color(ver_color)
                                     .hover(|s| s.text_color(theme::accent()))
                                     .on_click(cx.listener(|this, _, _, cx| {
+                                        this.settings_tab = SettingsTab::Updates;
                                         this.active_dialog = ActiveDialog::Settings;
                                         cx.notify();
                                     }))
@@ -842,6 +847,7 @@ impl Render for MainWindow {
                                         .id("status-net-pill")
                                         .cursor(gpui::CursorStyle::PointingHand)
                                         .on_click(cx.listener(|this, _, _, cx| {
+                                            this.settings_tab = SettingsTab::Indexes;
                                             this.active_dialog = ActiveDialog::Settings;
                                             cx.notify();
                                         }))

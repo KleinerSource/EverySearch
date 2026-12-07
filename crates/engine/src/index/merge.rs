@@ -181,10 +181,13 @@ impl Index {
                 }
                 let mut flags = seen_flags(seen, 0);
                 let lower = t.name.to_lowercase();
+                if seen.is_dir && rules.excludes_name(&lower) {
+                    continue;
+                }
                 if seen.is_dir
                     && (is_skipped_dir(&lower)
                         || (rules.skip_build_dirs && is_named_build_dir(&lower))
-                        || rules.excludes(&t.path))
+                        || rules.excludes_path(&t.path))
                 {
                     flags |= FLAG_PRUNED;
                 }

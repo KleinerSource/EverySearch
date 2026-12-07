@@ -577,10 +577,14 @@ impl Index {
         };
         let mut out = Vec::with_capacity(entries.len());
         for entry in entries {
+            if entry.kind == EntryKind::Dir && rules.excludes_name(&entry.sort_key) {
+                out.push(NO_PARENT);
+                continue;
+            }
             let build_dir = entry.kind == EntryKind::Dir
                 && ((skip_build_dirs
                     && is_build_dir(&entry.sort_key, &mut siblings.iter().copied()))
-                    || parent_path.is_some_and(|p| rules.excludes(&p.join(&*entry.name))));
+                    || parent_path.is_some_and(|p| rules.excludes_path(&p.join(&*entry.name))));
             let mut flags = 0;
             if entry.is_dir_like() {
                 flags |= FLAG_DIR;

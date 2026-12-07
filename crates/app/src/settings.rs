@@ -51,8 +51,12 @@ pub(crate) struct Settings {
     pub(crate) network_volumes: Vec<PathBuf>,
     /// Auto-discovered network drives explicitly disabled by the user.
     pub(crate) disabled_network_volumes: Vec<PathBuf>,
-    /// Folder paths whose contents are excluded from indexing.
+    /// Enable user directory/name exclusions during indexing & live watching.
+    pub(crate) enable_exclusions: bool,
+    /// Folder paths or path wildcards whose contents are excluded from indexing.
     pub(crate) exclusions: Vec<PathBuf>,
+    /// Folder names or wildcards excluded across all volumes (omits folder and subtree).
+    pub(crate) excluded_names: Vec<String>,
     /// Skip common build/package cache directories (`node_modules`, `target`, `.git`, etc.).
     pub(crate) skip_build_dirs: bool,
     /// Show hidden/system files in default query results.
@@ -86,7 +90,9 @@ impl Default for Settings {
             auto_index_network: true,
             network_volumes: Vec::new(),
             disabled_network_volumes: Vec::new(),
+            enable_exclusions: true,
             exclusions: Vec::new(),
+            excluded_names: Vec::new(),
             skip_build_dirs: true,
             show_hidden: false,
             show_preview: false,
@@ -104,6 +110,24 @@ impl Default for Settings {
 }
 
 impl Settings {
+    /// Active path exclusions respecting [`Self::enable_exclusions`].
+    pub(crate) fn effective_excluded_paths(&self) -> Vec<PathBuf> {
+        if self.enable_exclusions {
+            self.exclusions.clone()
+        } else {
+            Vec::new()
+        }
+    }
+
+    /// Active folder-name exclusions respecting [`Self::enable_exclusions`].
+    pub(crate) fn effective_excluded_names(&self) -> Vec<String> {
+        if self.enable_exclusions {
+            self.excluded_names.clone()
+        } else {
+            Vec::new()
+        }
+    }
+
     /// Loads settings from `path`, returning defaults when missing or malformed.
     pub(crate) fn load_from(path: &Path) -> Self {
         let Ok(raw) = fs::read_to_string(path) else {

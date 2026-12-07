@@ -4,12 +4,16 @@ use std::path::{Path, PathBuf};
 
 use everysearch_engine::wide;
 use windows::Win32::Foundation::HWND;
-use windows::Win32::System::Com::{COINIT_APARTMENTTHREADED, CoInitializeEx, CoTaskMemFree, CoUninitialize};
+use windows::Win32::System::Com::{
+    CLSCTX_INPROC_SERVER, COINIT_APARTMENTTHREADED, CoCreateInstance, CoInitializeEx, CoTaskMemFree,
+    CoUninitialize,
+};
 use windows::Win32::UI::Shell::Common::ITEMIDLIST;
 use windows::Win32::UI::Shell::{
-    FO_DELETE, FOF_ALLOWUNDO, FOF_NOCONFIRMATION, FOF_NOERRORUI, ILFree, OPENASINFO,
+    FO_DELETE, FOF_ALLOWUNDO, FOF_NOCONFIRMATION, FOF_NOERRORUI, FOS_FORCEFILESYSTEM,
+    FOS_NOCHANGEDIR, FOS_PICKFOLDERS, FileOpenDialog, IFileOpenDialog, ILFree, OPENASINFO,
     SHFileOperationW, SHFILEOPSTRUCTW, SHOpenFolderAndSelectItems, SHOpenWithDialog,
-    SHParseDisplayName, SHOP_FILEPATH, SHObjectProperties, ShellExecuteW,
+    SHParseDisplayName, SHOP_FILEPATH, SHObjectProperties, SIGDN_FILESYSPATH, ShellExecuteW,
 };
 use windows::Win32::UI::WindowsAndMessaging::SW_SHOWNORMAL;
 use windows::core::{PCWSTR, w};
@@ -139,6 +143,48 @@ pub fn delete_items(paths: &[PathBuf], permanent: bool, confirm: bool) -> bool {
     // SAFETY: `double_nul` is double-NUL-terminated and outlives SHFileOperationW.
     let rc = unsafe { SHFileOperationW(&raw mut op) };
     rc == 0 && !op.fAnyOperationsAborted.as_bool()
+}
+
+/// Shows a native Windows folder selection dialog (`IFileOpenDialog` + `FOS_PICKFOLDERS`).
+/// Must be called from a background worker thread so modal UI never stalls the GPUI loop.
+pub fn pick_folder(title: &str) -> Option<PathBuf> {
+    struct ComGuard(bool);
+    impl Drop for ComGuard {
+        fn drop(&mut self) {
+            if self.0 {
+                // SAFETY: pairs with successful `CoInitializeEx` in `pick_folder`.
+                unsafe { CoUninitialize() };
+            }
+        }
+    }
+    // SAFETY: initializes STA COM for `IFileOpenDialog`.
+    let _com = ComGuard(unsafe { CoInitializeEx(None, COINIT_APARTMENTTHREADED) }.is_ok());
+    // SAFETY: creates the standard system `FileOpenDialog` in-process COM object.
+    let dialog: IFileOpenDialog =
+        unsafe { CoCreateInstance(&FileOpenDialog, None, CLSCTX_INPROC_SERVER) }.ok()?;
+    // SAFETY: standard COM option getter/setter on initialized `IFileOpenDialog`.
+    let opts = unsafe { dialog.GetOptions() }.ok()?;
+    // SAFETY: configures folder-only filesystem picker without altering current directory.
+    unsafe { dialog.SetOptions(opts | FOS_PICKFOLDERS | FOS_FORCEFILESYSTEM | FOS_NOCHANGEDIR) }
+        .ok()?;
+    let w_title = wide(title);
+    // SAFETY: `w_title` is NUL-terminated for the duration of the call.
+    let _ = unsafe { dialog.SetTitle(PCWSTR(w_title.as_ptr())) };
+    // SAFETY: displays modal Windows folder picker.
+    if unsafe { dialog.Show(None) }.is_err() {
+        return None;
+    }
+    // SAFETY: `Show` succeeded so a selected `IShellItem` is present.
+    let item = unsafe { dialog.GetResult() }.ok()?;
+    // SAFETY: asks for Win32 filesystem path; freed with `CoTaskMemFree` below.
+    let pwstr = unsafe { item.GetDisplayName(SIGDN_FILESYSPATH) }.ok()?;
+    // SAFETY: `pwstr` is a valid NUL-terminated COM-allocated UTF-16 string.
+    let path_str = unsafe { pwstr.to_string() }.ok();
+    if !pwstr.0.is_null() {
+        // SAFETY: `pwstr` was allocated by `IShellItem::GetDisplayName`.
+        unsafe { CoTaskMemFree(Some(pwstr.0.cast())) };
+    }
+    path_str.filter(|s| !s.is_empty()).map(PathBuf::from)
 }
 
 /// Launches elevated `everysearch.exe --indexd <args>` via UAC (`runas`).
