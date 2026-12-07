@@ -2,6 +2,14 @@
 
 All notable changes to EverySearch are documented in this file.
 
+## [0.4.5] - 2026-12-07
+
+### Fixed
+- **OLE Drag-Out Crash & Blank Drag Box (`修复拖拽崩溃与网络路径白框`)**:
+  - Deferred `drag_files_out` outside GPUI's `on_mouse_move` event dispatch via `cx.spawn(...)` in both Classic Main Window and Quick Launcher while holding `gpui_windows::begin_modal_drag()`, preventing re-entrant `RefCell<App>` borrow panics from `IDropTarget`/`WndProc` callbacks during Windows' modal OLE loop.
+  - Added re-entrancy `dragging` guards in both windows and a `seen_down` state machine in `BasicDropSource::QueryContinueDrag` so releasing the mouse button before the deferred loop starts cancels cleanly instead of misfiring a drop.
+  - Used native `DoDragDrop` for plain `CF_HDROP`-only objects without Shell PIDLs (such as UNC network paths like `\\Server\Share\...`), eliminating the frozen blank white drag rectangle.
+
 ## [0.4.4] - 2026-12-07
 
 ### Fixed

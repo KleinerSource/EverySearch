@@ -246,8 +246,13 @@ impl QuickLauncher {
         cx.notify();
     }
 
-    fn on_mouse_move(&mut self, ev: &MouseMoveEvent, window: &mut Window, _: &mut Context<Self>) {
-        if ev.pressed_button != Some(MouseButton::Left) {
+    fn on_mouse_move(
+        &mut self,
+        ev: &MouseMoveEvent,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if self.dragging || ev.pressed_button != Some(MouseButton::Left) {
             self.drag_candidate = None;
             return;
         }
@@ -261,13 +266,30 @@ impl QuickLauncher {
                 return;
             };
             self.dragging = true;
-            let dropped = drag_files_out(std::slice::from_ref(&item.path));
-            self.dragging = false;
-            if dropped {
-                self.state.record_open(&item.path, item.is_dir);
-                let _ = self.state.ui_tx.send(UiEvent::CloseLauncher);
-                window.remove_window();
-            }
+            let handle = window.window_handle();
+            // Defer entering Windows' modal OLE drag loop outside GPUI's mouse event dispatch
+            // so IDropTarget/WndProc re-entrancy cannot panic on AppCell borrow.
+            cx.spawn(async move |this, cx| {
+                #[cfg(windows)]
+                let modal = gpui_windows::begin_modal_drag();
+                let dropped = drag_files_out(std::slice::from_ref(&item.path));
+                #[cfg(windows)]
+                drop(modal);
+                let _ = this.update(cx, |this, _| {
+                    this.dragging = false;
+                    this.drag_candidate = None;
+                    if dropped {
+                        this.state.record_open(&item.path, item.is_dir);
+                        let _ = this.state.ui_tx.send(UiEvent::CloseLauncher);
+                    }
+                });
+                if dropped {
+                    let _ = cx.update_window(handle, |_, window, _| {
+                        window.remove_window();
+                    });
+                }
+            })
+            .detach();
         }
     }
 }
@@ -375,7 +397,9 @@ impl Render for QuickLauncher {
                                 MouseButton::Left,
                                 cx.listener(move |this, ev: &gpui::MouseDownEvent, _, cx| {
                                     this.selected = ix;
-                                    this.drag_candidate = Some((ev.position, hit_open.clone()));
+                                    if !this.dragging {
+                                        this.drag_candidate = Some((ev.position, hit_open.clone()));
+                                    }
                                     cx.notify();
                                 }),
                             )

@@ -35,6 +35,9 @@ zip.workspace = true
 [build-dependencies]
 embed-resource.workspace = true
 
+[target.'cfg(windows)'.dependencies]
+gpui_windows.workspace = true
+
 [dev-dependencies]
 tempfile.workspace = true
 

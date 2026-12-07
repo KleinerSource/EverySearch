@@ -148,6 +148,7 @@ pub(crate) struct MainWindow {
     pub(crate) quick_look_zoom: f32,
     pub(crate) quick_look_pdf_page: u32,
     drag_candidate: Option<(Point<Pixels>, PathBuf)>,
+    dragging: bool,
     search_gen: Arc<AtomicU64>,
     cancel_search: Arc<AtomicBool>,
     _subs: Vec<Subscription>,
@@ -210,6 +211,7 @@ impl MainWindow {
             quick_look_zoom: 1.0,
             quick_look_pdf_page: 0,
             drag_candidate: None,
+            dragging: false,
             search_gen: Arc::new(AtomicU64::new(0)),
             cancel_search: Arc::new(AtomicBool::new(false)),
             _subs: vec![sub_input],
@@ -678,9 +680,9 @@ impl MainWindow {
         &mut self,
         ev: &MouseMoveEvent,
         _: &mut Window,
-        _: &mut Context<Self>,
+        cx: &mut Context<Self>,
     ) {
-        if ev.pressed_button != Some(MouseButton::Left) {
+        if self.dragging || ev.pressed_button != Some(MouseButton::Left) {
             self.drag_candidate = None;
             return;
         }
@@ -693,7 +695,21 @@ impl MainWindow {
             let Some((_, path)) = self.drag_candidate.take() else {
                 return;
             };
-            let _ = drag_files_out(&[path]);
+            self.dragging = true;
+            // Defer entering Windows' modal OLE drag loop until this mouse event returns so
+            // AppCell is not mutably borrowed when IDropTarget/WndProc callbacks arrive.
+            cx.spawn(async move |this, cx| {
+                #[cfg(windows)]
+                let modal = gpui_windows::begin_modal_drag();
+                let _ = drag_files_out(&[path]);
+                #[cfg(windows)]
+                drop(modal);
+                let _ = this.update(cx, |this, _| {
+                    this.dragging = false;
+                    this.drag_candidate = None;
+                });
+            })
+            .detach();
         }
     }
 }
@@ -748,7 +764,9 @@ fn handle_row_click(
     cx: &mut Context<MainWindow>,
 ) {
     this.table_focus.focus(window, cx);
-    this.drag_candidate = Some((pos, item.path.clone()));
+    if !this.dragging {
+        this.drag_candidate = Some((pos, item.path.clone()));
+    }
     this.select_row(row, Some(item), cx);
 }
 
