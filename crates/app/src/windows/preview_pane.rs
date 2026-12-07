@@ -10,7 +10,7 @@ use everysearch_ui::theme::{self, UiFont as _};
 use gpui::{AnyElement, FontWeight, IntoElement, Styled as _, div, img, prelude::*, px};
 
 use crate::i18n;
-use crate::state::{PreviewData, PreviewNote};
+use crate::state::{ArchiveEntry, PreviewData, PreviewNote};
 use crate::windows::{format_attrs, format_modified, format_size};
 
 /// Renders the right-side collapsible preview pane for `selected` item and `preview` payload.
@@ -170,6 +170,31 @@ fn render_preview_body(preview: &PreviewData) -> AnyElement {
                     .child(format!("{width} × {height} px")),
             )
             .into_any_element(),
+        PreviewData::Pdf {
+            image,
+            page,
+            pages,
+            ..
+        } => div()
+            .size_full()
+            .flex()
+            .flex_col()
+            .items_center()
+            .justify_center()
+            .gap(px(8.0))
+            .child(
+                img(Arc::clone(image))
+                    .max_w(px(300.0))
+                    .max_h(px(360.0)),
+            )
+            .child(
+                div()
+                    .text_size(px(11.0))
+                    .text_color(theme::text_muted())
+                    .child(i18n::fmt_pdf_page(*page, *pages)),
+            )
+            .into_any_element(),
+        PreviewData::Archive { entries, total } => render_archive_list(entries, *total),
         PreviewData::Text {
             lines,
             truncated,
@@ -179,6 +204,7 @@ fn render_preview_body(preview: &PreviewData) -> AnyElement {
         PreviewData::Metadata(note) => {
             let text = match note {
                 PreviewNote::EmptyFolder => s.preview_empty_folder.to_owned(),
+                PreviewNote::CloudPlaceholder => s.preview_cloud.to_owned(),
                 PreviewNote::CannotOpen => s.preview_cannot_open.to_owned(),
                 PreviewNote::EmptyFile => s.preview_empty_file.to_owned(),
                 PreviewNote::Binary(bytes) => i18n::fmt_binary_preview(*bytes),
@@ -231,6 +257,60 @@ fn render_preview_text(
                 .text_size(px(11.0))
                 .text_color(theme::text_placeholder())
                 .child(truncated_label),
+        );
+    }
+    col.into_any_element()
+}
+
+fn render_archive_list(entries: &[ArchiveEntry], total: usize) -> AnyElement {
+    let mut col = div()
+        .id("preview-archive-scroll")
+        .size_full()
+        .overflow_y_scroll()
+        .flex()
+        .flex_col()
+        .gap(px(2.0))
+        .text_size(px(11.5))
+        .text_color(theme::text())
+        .child(
+            div()
+                .pb(px(4.0))
+                .text_size(px(11.0))
+                .text_color(theme::text_muted())
+                .child(i18n::fmt_archive_count(entries.len(), total)),
+        );
+    for entry in entries {
+        let icon = if entry.is_dir { "📁" } else { "📄" };
+        let sz = if entry.is_dir {
+            String::new()
+        } else {
+            format_size(entry.size)
+        };
+        col = col.child(
+            div()
+                .w_full()
+                .px(px(4.0))
+                .py(px(2.0))
+                .flex()
+                .items_center()
+                .justify_between()
+                .gap(px(8.0))
+                .child(
+                    div()
+                        .flex_1()
+                        .min_w_0()
+                        .truncate()
+                        .child(format!("{icon} {}", entry.name)),
+                )
+                .when(!sz.is_empty(), |d| {
+                    d.child(
+                        div()
+                            .mono_font()
+                            .text_size(px(10.5))
+                            .text_color(theme::text_muted())
+                            .child(sz),
+                    )
+                }),
         );
     }
     col.into_any_element()

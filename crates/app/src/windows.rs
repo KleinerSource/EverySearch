@@ -4,6 +4,7 @@ pub(crate) mod dialogs;
 pub(crate) mod main_window;
 pub(crate) mod preview_pane;
 pub(crate) mod quick_launcher;
+pub(crate) mod quick_look;
 pub(crate) mod result_table;
 
 use std::time::{SystemTime, UNIX_EPOCH};

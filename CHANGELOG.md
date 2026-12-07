@@ -2,6 +2,14 @@
 
 All notable changes to EverySearch are documented in this file.
 
+## [0.4.0] - 2026-12-07
+
+### Added
+- **Arke-Style Spacebar Quick Look (`空格预览`)**:
+  - Pressing `Space` on the selected search result opens a centered Quick Look overlay (dismissed via `Space`, `Esc`, close button, or clicking the backdrop); `Up`/`Down`/`PageUp`/`PageDown` keep switching files live while `Ctrl+±`/`Ctrl+0` control zoom (`50%`–`300%`).
+  - **Native Windows PDF Page Rendering (`Windows.Data.Pdf`)**: Renders crisp PDF pages directly via `Windows.Data.Pdf` with `Left`/`Right` multi-page turning and floating page indicator (falling back to text extraction if unavailable).
+  - **ZIP Archive Inspection & Encoding Support**: Lists `.zip` central directory contents without extraction, decodes UTF-16 LE / UTF-16 BE / UTF-8 BOM text files properly, scales images up to `1600px`, and skips opening online-only cloud placeholders safely.
+
 ## [0.3.0] - 2026-12-07
 
 ### Added

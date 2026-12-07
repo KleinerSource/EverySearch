@@ -118,8 +118,14 @@ pub(crate) struct Strings {
     pub preview_none: &'static str,
     pub preview_truncated: &'static str,
     pub preview_empty_folder: &'static str,
+    pub preview_cloud: &'static str,
     pub preview_cannot_open: &'static str,
     pub preview_empty_file: &'static str,
+
+    // Quick Look (Spacebar preview)
+    pub ql_open_with: &'static str,
+    pub ql_hint_default: &'static str,
+    pub ql_hint_pdf: &'static str,
 
     // Quick launcher
     pub launcher_placeholder: &'static str,
@@ -264,8 +270,13 @@ const EN: Strings = Strings {
     preview_none: "No preview",
     preview_truncated: "… preview truncated …",
     preview_empty_folder: "Empty folder (or contents inaccessible).",
+    preview_cloud: "Cloud-only placeholder (stored online). Open it to download.",
     preview_cannot_open: "Unable to open file for preview.",
     preview_empty_file: "0-byte empty file.",
+
+    ql_open_with: "Open With",
+    ql_hint_default: "↑↓ / ←→ Switch  ·  Space / Esc Close  ·  Enter Open  ·  Ctrl+± Zoom",
+    ql_hint_pdf: "←→ Turn Page  ·  ↑↓ Switch File  ·  Space / Esc Close  ·  Enter Open  ·  Ctrl+± Zoom",
 
     launcher_placeholder: "Quick Search… (Enter open, Tab main window, Esc hide)",
     launcher_footer_left: "Enter Open  ·  Ctrl+Enter Reveal in Explorer  ·  Tab Send to Main Window",
@@ -312,7 +323,7 @@ const EN: Strings = Strings {
     lbl_no_exclude_paths: "No folder paths excluded yet.",
 
     sec_shortcut_ref: "Built-in Keyboard Shortcuts",
-    shortcut_ref_lines: "Ctrl+F / Ctrl+L: Focus search  ·  Enter: Open  ·  Ctrl+Enter: Reveal in Explorer\nCtrl+C: Copy path  ·  Ctrl+Shift+C: Copy file  ·  F5: Rebuild index  ·  Alt+Enter: Properties",
+    shortcut_ref_lines: "Space: Quick Look  ·  Ctrl+F / Ctrl+L: Focus search  ·  Enter: Open  ·  Ctrl+Enter: Reveal in Explorer\nCtrl+C: Copy path  ·  Ctrl+Shift+C: Copy file  ·  F5: Rebuild index  ·  Ctrl+± / 0: Preview zoom",
 
     sec_behavior: "Indexing, Appearance & Language",
     toggle_skip_build: "Skip Build Dirs (target/node_modules)",
@@ -403,8 +414,13 @@ const ZH_CN: Strings = Strings {
     preview_none: "暂无预览",
     preview_truncated: "… 预览内容已截断 …",
     preview_empty_folder: "空文件夹（或暂无访问权限）。",
+    preview_cloud: "云端占位文件（仅在线存储），打开文件即可下载到本地。",
     preview_cannot_open: "无法打开该文件进行预览。",
     preview_empty_file: "0 字节空文件。",
+
+    ql_open_with: "打开方式",
+    ql_hint_default: "↑↓ / ←→ 切换文件  ·  空格 / Esc 关闭  ·  Enter 打开  ·  Ctrl+± 缩放",
+    ql_hint_pdf: "←→ 翻页  ·  ↑↓ 切换文件  ·  空格 / Esc 关闭  ·  Enter 打开  ·  Ctrl+± 缩放",
 
     launcher_placeholder: "快速搜索…（Enter 打开，Tab 切换主窗口，Esc 隐藏）",
     launcher_footer_left: "Enter 打开  ·  Ctrl+Enter 定位目录  ·  Tab 发送到主窗口",
@@ -451,7 +467,7 @@ const ZH_CN: Strings = Strings {
     lbl_no_exclude_paths: "暂未添加路径排除规则。",
 
     sec_shortcut_ref: "内置快捷键一览",
-    shortcut_ref_lines: "Ctrl+F / Ctrl+L：聚焦搜索框  ·  Enter：打开  ·  Ctrl+Enter：定位目录\nCtrl+C：复制路径  ·  Ctrl+Shift+C：复制文件  ·  F5：重建索引  ·  Alt+Enter：属性",
+    shortcut_ref_lines: "空格：快速预览  ·  Ctrl+F / Ctrl+L：聚焦搜索框  ·  Enter：打开  ·  Ctrl+Enter：定位目录\nCtrl+C：复制路径  ·  Ctrl+Shift+C：复制文件  ·  F5：重建索引  ·  Ctrl+± / 0：缩放预览",
 
     sec_behavior: "索引、外观与界面语言",
     toggle_skip_build: "跳过构建缓存目录 (target/node_modules)",
@@ -651,6 +667,33 @@ pub(crate) fn fmt_binary_preview(bytes: usize) -> String {
     match active() {
         ResolvedLang::En => format!("Binary file ({bytes} bytes read)."),
         ResolvedLang::ZhCn => format!("二进制文件（已读取 {bytes} 字节）。"),
+    }
+}
+
+pub(crate) fn fmt_pdf_page(page_zero: u32, pages: u32) -> String {
+    let page = page_zero + 1;
+    match active() {
+        ResolvedLang::En => format!("Page {page} / {pages}"),
+        ResolvedLang::ZhCn => format!("第 {page} / {pages} 页"),
+    }
+}
+
+pub(crate) fn fmt_archive_count(shown: usize, total: usize) -> String {
+    match active() {
+        ResolvedLang::En => {
+            if shown >= total {
+                format!("{total} items in archive")
+            } else {
+                format!("Showing {shown} of {total} items")
+            }
+        }
+        ResolvedLang::ZhCn => {
+            if shown >= total {
+                format!("压缩包内共 {total} 项")
+            } else {
+                format!("显示前 {shown} 项（共 {total} 项）")
+            }
+        }
     }
 }
 

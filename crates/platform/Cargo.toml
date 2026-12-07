@@ -13,6 +13,7 @@ doctest = false
 [dependencies]
 everysearch-engine.workspace = true
 flume.workspace = true
+image.workspace = true
 log.workspace = true
 parking_lot.workspace = true
 serde.workspace = true
@@ -25,6 +26,9 @@ windows-core.workspace = true
 [target.'cfg(windows)'.dependencies.windows]
 workspace = true
 features = [
+    "Data_Pdf",
+    "Storage",
+    "Storage_Streams",
     "Win32_Foundation",
     "Win32_Globalization",
     "Win32_Graphics_Gdi",

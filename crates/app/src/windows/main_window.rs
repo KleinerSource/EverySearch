@@ -26,12 +26,13 @@ use gpui::{
 use crate::build_info;
 use crate::i18n::{self, Language};
 use crate::settings::ColumnWidths;
-use crate::state::{AppState, UiEvent, extract_content_needle};
+use crate::state::{AppState, PreviewData, UiEvent, extract_content_needle};
 use crate::update::UpdateStatus;
 use crate::windows::dialogs::{
     ActiveDialog, DialogInputs, SettingsTab, render_filter_manager_modal, render_settings_modal,
 };
 use crate::windows::preview_pane::render_preview_pane;
+use crate::windows::quick_look::render_quick_look_overlay;
 use crate::windows::result_table::{RowCallbacks, render_header, render_rows};
 
 actions!(
@@ -67,14 +68,30 @@ actions!(
         PropertiesSelected,
         /// Triggers an index rebuild (F5).
         RebuildNow,
+        /// Toggles Arke-style Spacebar Quick Look file preview overlay.
+        ToggleQuickLook,
+        /// Closes active Quick Look overlay or dialog on Escape.
+        DismissOverlay,
+        /// Previous PDF page (or previous item when Quick Look is open).
+        QuickLookPrev,
+        /// Next PDF page (or next item when Quick Look is open).
+        QuickLookNext,
+        /// Zooms in Quick Look content.
+        ZoomIn,
+        /// Zooms out Quick Look content.
+        ZoomOut,
+        /// Resets Quick Look zoom to 100%.
+        ZoomReset,
     ]
 );
 
 const CONTEXT: &str = "MainWindow";
+const TABLE_CONTEXT: &str = "ResultTable";
 
 /// Registers keyboard shortcuts for [`MainWindow`].
 pub(crate) fn bind_keys(cx: &mut App) {
     let ctx = Some(CONTEXT);
+    let table_ctx = Some(TABLE_CONTEXT);
     cx.bind_keys([
         KeyBinding::new("ctrl-f", FocusSearch, ctx),
         KeyBinding::new("ctrl-l", FocusSearch, ctx),
@@ -92,6 +109,14 @@ pub(crate) fn bind_keys(cx: &mut App) {
         KeyBinding::new("shift-delete", DeletePermanentSelected, ctx),
         KeyBinding::new("alt-enter", PropertiesSelected, ctx),
         KeyBinding::new("f5", RebuildNow, ctx),
+        KeyBinding::new("escape", DismissOverlay, ctx),
+        KeyBinding::new("ctrl-=", ZoomIn, ctx),
+        KeyBinding::new("ctrl-+", ZoomIn, ctx),
+        KeyBinding::new("ctrl--", ZoomOut, ctx),
+        KeyBinding::new("ctrl-0", ZoomReset, ctx),
+        KeyBinding::new("space", ToggleQuickLook, table_ctx),
+        KeyBinding::new("left", QuickLookPrev, table_ctx),
+        KeyBinding::new("right", QuickLookNext, table_ctx),
     ]);
 }
 
@@ -113,6 +138,9 @@ pub(crate) struct MainWindow {
     pub(crate) active_dialog: ActiveDialog,
     pub(crate) settings_tab: SettingsTab,
     pub(crate) dialogs: DialogInputs,
+    pub(crate) quick_look_open: bool,
+    pub(crate) quick_look_zoom: f32,
+    pub(crate) quick_look_pdf_page: u32,
     search_gen: Arc<AtomicU64>,
     cancel_search: Arc<AtomicBool>,
     _subs: Vec<Subscription>,
@@ -171,6 +199,9 @@ impl MainWindow {
             active_dialog: ActiveDialog::None,
             settings_tab: SettingsTab::General,
             dialogs,
+            quick_look_open: false,
+            quick_look_zoom: 1.0,
+            quick_look_pdf_page: 0,
             search_gen: Arc::new(AtomicU64::new(0)),
             cancel_search: Arc::new(AtomicBool::new(false)),
             _subs: vec![sub_input],
@@ -292,16 +323,9 @@ impl MainWindow {
                     win.selected_row = keep;
                     if let Some(r) = keep {
                         win.selected_item = win.results.resolve_row(r);
-                        if win.state.settings.read().show_preview
-                            && let Some(item) = &win.selected_item
-                        {
-                            let raw = win.search_input.read(cx).committed_text();
-                            win.state.request_preview(
-                                item.path.clone(),
-                                item.is_dir,
-                                extract_content_needle(&raw),
-                            );
-                        }
+                        win.quick_look_pdf_page = 0;
+                        win.quick_look_zoom = 1.0;
+                        win.request_current_preview(cx);
                     }
                 }
                 cx.notify();
@@ -338,18 +362,105 @@ impl MainWindow {
         }
         let clamped = row.min(self.results.len() - 1);
         let item = item.or_else(|| self.results.resolve_row(clamped));
+        let path_changed = self.selected_item.as_ref().map(|i| &i.path)
+            != item.as_ref().map(|i| &i.path);
         self.selected_row = Some(clamped);
-        self.selected_item.clone_from(&item);
+        self.selected_item = item;
+        if path_changed {
+            self.quick_look_pdf_page = 0;
+            self.quick_look_zoom = 1.0;
+        }
         self.scroll.scroll_to_item(clamped, ScrollStrategy::Nearest);
+        self.request_current_preview(cx);
+        cx.notify();
+    }
 
-        if self.state.settings.read().show_preview
-            && let Some(it) = item
+    fn request_current_preview(&self, cx: &Context<Self>) {
+        if (self.state.settings.read().show_preview || self.quick_look_open)
+            && let Some(item) = &self.selected_item
         {
             let raw = self.search_input.read(cx).committed_text();
-            self.state
-                .request_preview(it.path, it.is_dir, extract_content_needle(&raw));
+            self.state.request_preview(
+                item.path.clone(),
+                item.is_dir,
+                item.cloud,
+                extract_content_needle(&raw),
+                self.quick_look_pdf_page,
+            );
         }
+    }
+
+    pub(crate) fn close_quick_look(&mut self, cx: &mut Context<Self>) {
+        if self.quick_look_open {
+            self.quick_look_open = false;
+            cx.notify();
+        }
+    }
+
+    pub(crate) fn toggle_quick_look_image_zoom(&mut self, cx: &mut Context<Self>) {
+        self.quick_look_zoom = if (self.quick_look_zoom - 1.0).abs() < 0.05 {
+            1.5
+        } else {
+            1.0
+        };
         cx.notify();
+    }
+
+    pub(crate) fn adjust_quick_look_zoom(&mut self, delta: f32, cx: &mut Context<Self>) {
+        if self.quick_look_open {
+            self.quick_look_zoom = (self.quick_look_zoom + delta).clamp(0.5, 3.0);
+            cx.notify();
+        }
+    }
+
+    pub(crate) fn reset_quick_look_zoom(&mut self, cx: &mut Context<Self>) {
+        if self.quick_look_open {
+            self.quick_look_zoom = 1.0;
+            cx.notify();
+        }
+    }
+
+    pub(crate) fn step_quick_look_item(
+        &mut self,
+        delta: isize,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.move_selection(delta, window, cx);
+    }
+
+    pub(crate) fn step_quick_look_prev(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if !self.quick_look_open {
+            return;
+        }
+        if let PreviewData::Pdf { page, pages, .. } = self.state.current_preview()
+            && pages > 1
+        {
+            if page > 0 {
+                self.quick_look_pdf_page = page - 1;
+                self.request_current_preview(cx);
+                cx.notify();
+            }
+            return;
+        }
+        self.move_selection(-1, window, cx);
+    }
+
+    pub(crate) fn step_quick_look_next(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if !self.quick_look_open {
+            return;
+        }
+        if let PreviewData::Pdf { page, pages, .. } = self.state.current_preview()
+            && pages > 1
+        {
+            if page + 1 < pages {
+                self.quick_look_pdf_page = page + 1;
+                self.request_current_preview(cx);
+                cx.notify();
+            }
+            return;
+        }
+        self.move_selection(1, window, cx);
     }
 
     fn move_selection(&mut self, delta: isize, window: &mut Window, cx: &mut Context<Self>) {
@@ -402,10 +513,14 @@ impl MainWindow {
         }
     }
 
-    fn on_open_selected(&mut self, _: &OpenSelected, _: &mut Window, _: &mut Context<Self>) {
+    fn on_open_selected(&mut self, _: &OpenSelected, _: &mut Window, cx: &mut Context<Self>) {
         if let Some(item) = &self.selected_item {
             open_item(&item.path);
             self.state.record_open(&item.path, item.is_dir);
+            if self.quick_look_open {
+                self.quick_look_open = false;
+                cx.notify();
+            }
         }
     }
 
@@ -458,6 +573,60 @@ impl MainWindow {
     fn on_rebuild(&mut self, _: &RebuildNow, _: &mut Window, cx: &mut Context<Self>) {
         self.state.rebuild_all();
         cx.notify();
+    }
+
+    fn on_toggle_quick_look(
+        &mut self,
+        _: &ToggleQuickLook,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if self.active_dialog != ActiveDialog::None {
+            return;
+        }
+        if self.quick_look_open {
+            self.quick_look_open = false;
+            cx.notify();
+            return;
+        }
+        if self.selected_item.is_some() {
+            self.quick_look_open = true;
+            self.quick_look_zoom = 1.0;
+            self.quick_look_pdf_page = 0;
+            self.table_focus.focus(window, cx);
+            self.request_current_preview(cx);
+            cx.notify();
+        }
+    }
+
+    fn on_dismiss_overlay(&mut self, _: &DismissOverlay, _: &mut Window, cx: &mut Context<Self>) {
+        if self.quick_look_open {
+            self.quick_look_open = false;
+            cx.notify();
+        } else if self.active_dialog != ActiveDialog::None {
+            self.active_dialog = ActiveDialog::None;
+            cx.notify();
+        }
+    }
+
+    fn on_ql_prev(&mut self, _: &QuickLookPrev, window: &mut Window, cx: &mut Context<Self>) {
+        self.step_quick_look_prev(window, cx);
+    }
+
+    fn on_ql_next(&mut self, _: &QuickLookNext, window: &mut Window, cx: &mut Context<Self>) {
+        self.step_quick_look_next(window, cx);
+    }
+
+    fn on_zoom_in(&mut self, _: &ZoomIn, _: &mut Window, cx: &mut Context<Self>) {
+        self.adjust_quick_look_zoom(0.25, cx);
+    }
+
+    fn on_zoom_out(&mut self, _: &ZoomOut, _: &mut Window, cx: &mut Context<Self>) {
+        self.adjust_quick_look_zoom(-0.25, cx);
+    }
+
+    fn on_zoom_reset(&mut self, _: &ZoomReset, _: &mut Window, cx: &mut Context<Self>) {
+        self.reset_quick_look_zoom(cx);
     }
 }
 
@@ -624,6 +793,22 @@ impl Render for MainWindow {
             None
         };
 
+        let quick_look = (self.quick_look_open && self.active_dialog == ActiveDialog::None)
+            .then(|| {
+                let item = self.selected_item.as_ref()?;
+                let preview_data = self.state.current_preview();
+                Some(render_quick_look_overlay(
+                    &self.state,
+                    item,
+                    &preview_data,
+                    self.selected_row.unwrap_or(0),
+                    total_matches,
+                    self.quick_look_zoom,
+                    cx,
+                ))
+            })
+            .flatten();
+
         let modal = match self.active_dialog {
             ActiveDialog::None => None,
             ActiveDialog::Settings => {
@@ -673,6 +858,13 @@ impl Render for MainWindow {
             .on_action(cx.listener(Self::on_delete_permanent))
             .on_action(cx.listener(Self::on_props))
             .on_action(cx.listener(Self::on_rebuild))
+            .on_action(cx.listener(Self::on_toggle_quick_look))
+            .on_action(cx.listener(Self::on_dismiss_overlay))
+            .on_action(cx.listener(Self::on_ql_prev))
+            .on_action(cx.listener(Self::on_ql_next))
+            .on_action(cx.listener(Self::on_zoom_in))
+            .on_action(cx.listener(Self::on_zoom_out))
+            .on_action(cx.listener(Self::on_zoom_reset))
             // Search & action bar
             .child(
                 div()
@@ -726,7 +918,13 @@ impl Render for MainWindow {
                         this.state.update_settings(next);
                         if enabled && let Some(item) = &this.selected_item {
                             let raw = this.search_input.read(cx).committed_text();
-                            this.state.request_preview(item.path.clone(), item.is_dir, extract_content_needle(&raw));
+                            this.state.request_preview(
+                                item.path.clone(),
+                                item.is_dir,
+                                item.cloud,
+                                extract_content_needle(&raw),
+                                this.quick_look_pdf_page,
+                            );
                         }
                         cx.notify();
                     })))
@@ -763,6 +961,7 @@ impl Render for MainWindow {
                     .child(
                         div()
                             .id("table-focus-region")
+                            .key_context(TABLE_CONTEXT)
                             .track_focus(&self.table_focus)
                             .flex_1()
                             .min_w_0()
@@ -858,5 +1057,6 @@ impl Render for MainWindow {
                     ),
             )
             .when_some(modal, gpui::ParentElement::child)
+            .when_some(quick_look, gpui::ParentElement::child)
     }
 }

@@ -24,6 +24,7 @@ use everysearch_platform::windows::drives::{
     logical_drive_mask, mapped_unc_target, normalize_volume_root,
 };
 use everysearch_platform::windows::icons::{IconPixels, discover_fixed_volumes, file_icon};
+use everysearch_platform::windows::pdf::render_page as render_pdf_page;
 use everysearch_platform::windows::power::can_build_now;
 use gpui::RenderImage;
 use image::imageops::FilterType;
@@ -62,9 +63,18 @@ pub(crate) enum UiEvent {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum PreviewNote {
     EmptyFolder,
+    CloudPlaceholder,
     CannotOpen,
     EmptyFile,
     Binary(usize),
+}
+
+/// One entry listed from an archive central directory without extracting.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct ArchiveEntry {
+    pub(crate) name: String,
+    pub(crate) size: u64,
+    pub(crate) is_dir: bool,
 }
 
 /// Asynchronous preview payload for the currently selected item.
@@ -77,10 +87,22 @@ pub(crate) enum PreviewData {
         width: u32,
         height: u32,
     },
+    Pdf {
+        image: Arc<RenderImage>,
+        page: u32,
+        pages: u32,
+        width: u32,
+        height: u32,
+    },
+    Archive {
+        entries: Vec<ArchiveEntry>,
+        total: usize,
+    },
     Text {
         lines: Vec<String>,
         truncated: bool,
         match_line: Option<usize>,
+        encoding: &'static str,
     },
     Metadata(PreviewNote),
 }
@@ -129,7 +151,9 @@ struct PreviewJob {
     seq: u64,
     path: PathBuf,
     is_dir: bool,
+    cloud: bool,
     needle: Option<String>,
+    pdf_page: u32,
 }
 
 /// Shared state across the Main Window, Quick Launcher, and IPC server.
@@ -728,7 +752,9 @@ impl AppState {
         &self,
         path: PathBuf,
         is_dir: bool,
+        cloud: bool,
         needle: Option<String>,
+        pdf_page: u32,
     ) {
         let seq = self.preview_gen.fetch_add(1, Ordering::Relaxed) + 1;
         *self.preview.write() = PreviewData::Loading(path.clone());
@@ -736,7 +762,9 @@ impl AppState {
             seq,
             path,
             is_dir,
+            cloud,
             needle,
+            pdf_page,
         });
     }
 
@@ -956,13 +984,16 @@ fn icon_cache_key(path: &Path, is_dir: bool) -> String {
     }
 }
 
-fn pixels_to_render_image(px: IconPixels) -> Option<Arc<RenderImage>> {
-    let mut bgra = px.rgba;
+fn rgba_to_render_image(width: u32, height: u32, mut bgra: Vec<u8>) -> Option<Arc<RenderImage>> {
     for chunk in bgra.as_chunks_mut::<4>().0 {
         chunk.swap(0, 2);
     }
-    let buf = image::RgbaImage::from_raw(px.width, px.height, bgra)?;
+    let buf = image::RgbaImage::from_raw(width, height, bgra)?;
     Some(Arc::new(RenderImage::new(vec![image::Frame::new(buf)])))
+}
+
+fn pixels_to_render_image(px: IconPixels) -> Option<Arc<RenderImage>> {
+    rgba_to_render_image(px.width, px.height, px.rgba)
 }
 
 fn spawn_icon_worker(state: &Arc<AppState>, rx: flume::Receiver<(String, PathBuf)>) {
@@ -1056,19 +1087,21 @@ fn spawn_preview_worker(state: &Arc<AppState>, rx: flume::Receiver<PreviewJob>) 
 
 #[expect(
     clippy::too_many_lines,
-    reason = "preview builder handles dir, image, office, pdf, and text in priority order"
+    reason = "preview builder handles dir, cloud, image, pdf, archive, office, and text in priority order"
 )]
 fn build_preview(state: &AppState, job: &PreviewJob) -> PreviewData {
     const MAX_PREVIEW_BYTES: usize = 128 * 1024;
+    const IMAGE_SIDE: u32 = 1600;
+    const PDF_SIDE: u32 = 1400;
     let path = &job.path;
     if job.is_dir {
         let mut lines = Vec::new();
         if let Some(children) = state.child_dir_sizes_any(path, &AtomicBool::new(false)) {
-            for (name, sz) in children.into_iter().take(24) {
+            for (name, sz) in children.into_iter().take(200) {
                 lines.push(format!("[DIR]  {name:<36}  {} bytes", sz.bytes));
             }
         } else if let Ok(rd) = fs::read_dir(path) {
-            for ent in rd.flatten().take(24) {
+            for ent in rd.flatten().take(200) {
                 let kind = if ent.file_type().is_ok_and(|t| t.is_dir()) {
                     "[DIR] "
                 } else {
@@ -1084,8 +1117,13 @@ fn build_preview(state: &AppState, job: &PreviewJob) -> PreviewData {
                 lines,
                 truncated: false,
                 match_line: None,
+                encoding: "Folder",
             }
         };
+    }
+
+    if job.cloud {
+        return PreviewData::Metadata(PreviewNote::CloudPlaceholder);
     }
 
     let ext = path
@@ -1101,21 +1139,62 @@ fn build_preview(state: &AppState, job: &PreviewJob) -> PreviewData {
     {
         let width = img.width();
         let height = img.height();
-        let scaled = if width > 460 || height > 460 {
-            img.resize(460, 460, FilterType::Triangle)
+        let scaled = if width > IMAGE_SIDE || height > IMAGE_SIDE {
+            img.resize(IMAGE_SIDE, IMAGE_SIDE, FilterType::Triangle)
         } else {
             img
         };
-        let mut rgba = scaled.to_rgba8();
-        for p in rgba.as_chunks_mut::<4>().0 {
-            p.swap(0, 2);
+        let rgba = scaled.to_rgba8();
+        if let Some(render) = rgba_to_render_image(rgba.width(), rgba.height(), rgba.into_raw()) {
+            return PreviewData::Image {
+                image: render,
+                width,
+                height,
+            };
         }
-        let render = Arc::new(RenderImage::new(vec![image::Frame::new(rgba)]));
-        return PreviewData::Image {
-            image: render,
-            width,
-            height,
-        };
+    }
+
+    if ext == "pdf" {
+        if let Some(rendered) = render_pdf_page(path, job.pdf_page, (PDF_SIDE, PDF_SIDE))
+            && let Some(render) =
+                rgba_to_render_image(rendered.width, rendered.height, rendered.rgba)
+        {
+            return PreviewData::Pdf {
+                image: render,
+                page: rendered.page,
+                pages: rendered.pages,
+                width: rendered.width,
+                height: rendered.height,
+            };
+        }
+        if let Ok(file) = File::open(path) {
+            let mut lines = Vec::new();
+            let _ = pdf_text::search_text(file, &mut || false, &mut |line| {
+                let trimmed = line.trim();
+                if !trimmed.is_empty() {
+                    lines.push(trimmed.to_owned());
+                    if lines.len() >= 200 {
+                        return Some(());
+                    }
+                }
+                None
+            });
+            if !lines.is_empty() {
+                let match_line = find_match_line(&lines, job.needle.as_deref());
+                return PreviewData::Text {
+                    truncated: lines.len() >= 200,
+                    lines,
+                    match_line,
+                    encoding: "PDF",
+                };
+            }
+        }
+    }
+
+    if ext == "zip"
+        && let Some(archive) = read_zip_preview(path)
+    {
+        return archive;
     }
 
     if let Some(name) = path.file_name().and_then(|n| n.to_str())
@@ -1127,7 +1206,7 @@ fn build_preview(state: &AppState, job: &PreviewJob) -> PreviewData {
             let trimmed = line.trim();
             if !trimmed.is_empty() {
                 lines.push(trimmed.to_owned());
-                if lines.len() >= 80 {
+                if lines.len() >= 300 {
                     return Some(());
                 }
             }
@@ -1136,33 +1215,10 @@ fn build_preview(state: &AppState, job: &PreviewJob) -> PreviewData {
         if !lines.is_empty() {
             let match_line = find_match_line(&lines, job.needle.as_deref());
             return PreviewData::Text {
-                truncated: lines.len() >= 80,
+                truncated: lines.len() >= 300,
                 lines,
                 match_line,
-            };
-        }
-    }
-
-    if ext == "pdf"
-        && let Ok(file) = File::open(path)
-    {
-        let mut lines = Vec::new();
-        let _ = pdf_text::search_text(file, &mut || false, &mut |line| {
-            let trimmed = line.trim();
-            if !trimmed.is_empty() {
-                lines.push(trimmed.to_owned());
-                if lines.len() >= 80 {
-                    return Some(());
-                }
-            }
-            None
-        });
-        if !lines.is_empty() {
-            let match_line = find_match_line(&lines, job.needle.as_deref());
-            return PreviewData::Text {
-                truncated: lines.len() >= 80,
-                lines,
-                match_line,
+                encoding: "Office",
             };
         }
     }
@@ -1176,13 +1232,11 @@ fn build_preview(state: &AppState, job: &PreviewJob) -> PreviewData {
     if buf.is_empty() {
         return PreviewData::Metadata(PreviewNote::EmptyFile);
     }
-    let probe = &buf[..buf.len().min(8192)];
-    if probe.contains(&0) {
+    let Some((encoding, text)) = decode_text_bytes(&buf) else {
         return PreviewData::Metadata(PreviewNote::Binary(n));
-    }
-    let text = String::from_utf8_lossy(&buf);
-    let mut lines: Vec<String> = text.lines().take(350).map(str::to_owned).collect();
-    let truncated = n == MAX_PREVIEW_BYTES || text.lines().nth(350).is_some();
+    };
+    let mut lines: Vec<String> = text.lines().take(500).map(str::to_owned).collect();
+    let truncated = n == MAX_PREVIEW_BYTES || text.lines().nth(500).is_some();
     let match_line = find_match_line(&lines, job.needle.as_deref());
     if lines.is_empty() {
         lines.push(String::new());
@@ -1191,7 +1245,70 @@ fn build_preview(state: &AppState, job: &PreviewJob) -> PreviewData {
         lines,
         truncated,
         match_line,
+        encoding,
     }
+}
+
+fn decode_text_bytes(buf: &[u8]) -> Option<(&'static str, String)> {
+    if let Some(rest) = buf.strip_prefix(&[0xFF, 0xFE]) {
+        let units: Vec<u16> = rest
+            .as_chunks::<2>()
+            .0
+            .iter()
+            .map(|c| u16::from_le_bytes(*c))
+            .collect();
+        return Some(("UTF-16 LE", String::from_utf16_lossy(&units)));
+    }
+    if let Some(rest) = buf.strip_prefix(&[0xFE, 0xFF]) {
+        let units: Vec<u16> = rest
+            .as_chunks::<2>()
+            .0
+            .iter()
+            .map(|c| u16::from_be_bytes(*c))
+            .collect();
+        return Some(("UTF-16 BE", String::from_utf16_lossy(&units)));
+    }
+    let body = buf.strip_prefix(&[0xEF, 0xBB, 0xBF]).unwrap_or(buf);
+    let probe = &body[..body.len().min(8192)];
+    if probe.contains(&0) {
+        return None;
+    }
+    Some(("UTF-8", String::from_utf8_lossy(body).into_owned()))
+}
+
+fn read_zip_preview(path: &Path) -> Option<PreviewData> {
+    const MAX_ARCHIVE_ITEMS: usize = 300;
+    let file = File::open(path).ok()?;
+    let mut archive = zip::ZipArchive::new(file).ok()?;
+    let total = archive.len();
+    let mut entries = Vec::with_capacity(total.min(MAX_ARCHIVE_ITEMS));
+    for ix in 0..total {
+        if let Ok(item) = archive.by_index_raw(ix) {
+            let name = item
+                .name()
+                .ok()
+                .map(std::borrow::Cow::into_owned)
+                .or_else(|| {
+                    item.mangled_name()
+                        .ok()
+                        .map(|p| p.to_string_lossy().into_owned())
+                });
+            if let Some(name) = name {
+                entries.push(ArchiveEntry {
+                    name,
+                    size: item.size(),
+                    is_dir: item.is_dir(),
+                });
+            }
+        }
+    }
+    entries.sort_by(|a, b| {
+        b.is_dir
+            .cmp(&a.is_dir)
+            .then_with(|| a.name.to_ascii_lowercase().cmp(&b.name.to_ascii_lowercase()))
+    });
+    entries.truncate(MAX_ARCHIVE_ITEMS);
+    Some(PreviewData::Archive { entries, total })
 }
 
 fn find_match_line(lines: &[String], needle: Option<&str>) -> Option<usize> {
@@ -1220,4 +1337,51 @@ pub(crate) fn extract_content_needle(query: &str) -> Option<String> {
     }
     let _ = content::ContentMatcher::new("");
     None
+}
+
+#[cfg(test)]
+mod preview_tests {
+    use std::io::Write;
+
+    use super::{PreviewData, decode_text_bytes, read_zip_preview};
+
+    #[test]
+    fn decodes_utf16_and_rejects_binary_nul() {
+        let mut le = vec![0xFF, 0xFE];
+        for unit in "你好".encode_utf16() {
+            le.extend_from_slice(&unit.to_le_bytes());
+        }
+        assert_eq!(decode_text_bytes(&le), Some(("UTF-16 LE", "你好".to_owned())));
+
+        let mut be = vec![0xFE, 0xFF];
+        for unit in "Hi".encode_utf16() {
+            be.extend_from_slice(&unit.to_be_bytes());
+        }
+        assert_eq!(decode_text_bytes(&be), Some(("UTF-16 BE", "Hi".to_owned())));
+
+        assert_eq!(
+            decode_text_bytes(b"\xEF\xBB\xBFhello"),
+            Some(("UTF-8", "hello".to_owned()))
+        );
+        assert_eq!(decode_text_bytes(b"\x7fELF\x00\x01"), None);
+    }
+
+    #[test]
+    fn reads_zip_central_directory_entries() -> Result<(), Box<dyn std::error::Error>> {
+        let dir = tempfile::tempdir()?;
+        let zip_path = dir.path().join("sample.zip");
+        let file = std::fs::File::create(&zip_path)?;
+        let mut writer = zip::ZipWriter::new(file);
+        writer.start_file("src/main.rs", zip::write::SimpleFileOptions::default())?;
+        writer.write_all(b"fn main() {}")?;
+        writer.finish()?;
+
+        let Some(PreviewData::Archive { entries, total }) = read_zip_preview(&zip_path) else {
+            return Err("expected archive preview".into());
+        };
+        assert_eq!(total, 1);
+        assert_eq!(entries[0].name, "src/main.rs");
+        assert_eq!(entries[0].size, 12);
+        Ok(())
+    }
 }
