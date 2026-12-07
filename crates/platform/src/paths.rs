@@ -93,6 +93,11 @@ pub fn index_cache_file() -> Option<PathBuf> {
     local_file("index.bin")
 }
 
+/// `%LOCALAPPDATA%\EverySearch\net-<key>.bin` for an isolated network drive or UNC share.
+pub fn network_index_cache_file(key: &str) -> Option<PathBuf> {
+    local_file(&format!("net-{key}.bin"))
+}
+
 /// `%LOCALAPPDATA%\EverySearch\everysearch.log`.
 pub fn log_file() -> Option<PathBuf> {
     local_file("everysearch.log")

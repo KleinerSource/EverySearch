@@ -15,6 +15,7 @@ use gpui::{
     prelude::*, px, uniform_list,
 };
 
+use crate::i18n;
 use crate::state::{AppState, UiEvent};
 use crate::windows::{format_size, parent_path_string_from_path};
 
@@ -73,7 +74,7 @@ impl QuickLauncher {
         cx: &mut Context<Self>,
     ) -> Self {
         let input = cx.new(|cx| {
-            TextInput::new("Quick Search… (Enter open, Tab main window, Esc hide)", cx)
+            TextInput::new(i18n::strings().launcher_placeholder, cx)
         });
         input.update(cx, |i, cx| i.focus(window, cx));
         let focus_handle = cx.focus_handle();
@@ -109,6 +110,12 @@ impl QuickLauncher {
         fh.focus(window, cx);
     }
 
+    pub(crate) fn sync_language(&mut self, cx: &mut Context<Self>) {
+        self.input
+            .update(cx, |i, cx| i.set_placeholder(i18n::strings().launcher_placeholder, cx));
+        cx.notify();
+    }
+
     pub(crate) fn run_query(&mut self, cx: &mut Context<Self>) {
         let query = self.input.read(cx).committed_text();
         let trimmed = query.trim();
@@ -139,7 +146,6 @@ impl QuickLauncher {
                 let cancel = AtomicBool::new(false);
                 recent = self
                     .state
-                    .index
                     .search_until(
                         "",
                         AppState::clock_now(),
@@ -148,7 +154,6 @@ impl QuickLauncher {
                         show_hidden,
                         &cancel,
                     )
-                    .unwrap_or_default()
                     .into_iter()
                     .map(|h| to_item(h, "", &snap))
                     .collect();
@@ -163,7 +168,6 @@ impl QuickLauncher {
         let needle_low = trimmed.to_ascii_lowercase();
         let mut results: Vec<LauncherItem> = self
             .state
-            .index
             .search_until(
                 trimmed,
                 AppState::clock_now(),
@@ -172,7 +176,6 @@ impl QuickLauncher {
                 show_hidden,
                 &cancel,
             )
-            .unwrap_or_default()
             .into_iter()
             .map(|h| to_item(h, &needle_low, &snap))
             .collect();
@@ -272,11 +275,13 @@ impl Render for QuickLauncher {
         reason = "Quick Launcher view layout reads cleanly in one render method"
     )]
     fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        let s = i18n::strings();
+        let folder_lbl = s.preview_folder;
         let row_count = self.hits.len();
         let list = uniform_list(
             "launcher-list",
             row_count,
-            cx.processor(|this, range: std::ops::Range<usize>, _, cx| {
+            cx.processor(move |this, range: std::ops::Range<usize>, _, cx| {
                 let mut out = Vec::with_capacity(range.len());
                 for ix in range {
                     let Some(hit) = this.hits.get(ix) else {
@@ -286,7 +291,7 @@ impl Render for QuickLauncher {
                     let parent = parent_path_string_from_path(&hit.path);
                     let icon = this.state.icon_or_request(&hit.path, hit.is_dir);
                     let size_txt = if hit.is_dir {
-                        "Folder".to_owned()
+                        folder_lbl.to_owned()
                     } else {
                         format_size(hit.size)
                     };
@@ -426,7 +431,7 @@ impl Render for QuickLauncher {
                             .justify_center()
                             .text_size(px(13.0))
                             .text_color(theme::text_placeholder())
-                            .child("No matching files")
+                            .child(s.empty_results)
                     })
                     .when(row_count > 0, |d| d.child(list)),
             )
@@ -442,8 +447,8 @@ impl Render for QuickLauncher {
                     .bg(theme::surface_alt())
                     .text_size(px(11.0))
                     .text_color(theme::text_muted())
-                    .child("Enter Open  ·  Ctrl+Enter Reveal in Explorer  ·  Tab Send to Main Window")
-                    .child("Esc Hide"),
+                    .child(s.launcher_footer_left)
+                    .child(s.launcher_footer_right),
             )
     }
 }

@@ -8,7 +8,7 @@
 #endif
 
 #ifndef AppVersion
-  #define AppVersion "0.1.0"
+  #define AppVersion "0.2.0"
 #endif
 #ifndef Arch
   #define Arch "x64"
@@ -55,28 +55,23 @@ CloseApplications=force
 CloseApplicationsFilter=everysearch.exe,es.exe
 RestartApplications=no
 
-#define ZhCn FileExists(CompilerPath + "Languages\ChineseSimplified.isl")
-
 [Languages]
 Name: "en"; MessagesFile: "compiler:Default.isl"
-#if ZhCn
-Name: "zhcn"; MessagesFile: "compiler:Languages\ChineseSimplified.isl"
-#endif
+Name: "zhcn"; MessagesFile: "compiler:Default.isl,ChineseSimplified.isl"
 
 [Messages]
 en.SelectTasksLabel2=Select the additional tasks you would like Setup to perform while installing [name], then click Install.
+zhcn.SelectTasksLabel2=选择安装 [name] 时希望执行的附加任务，然后点击“安装”。
 
 [CustomMessages]
 en.TaskAddToPath=Add es.exe installation folder to PATH
 en.TaskAutoStart=Launch EverySearch automatically when Windows starts
 en.TaskInstallService=Install EverySearchIndex service for NTFS $MFT & USN journal (Admin install only)
 en.KeepSettings=Keep your EverySearch settings, filters and bookmarks for next time?
-#if ZhCn
 zhcn.TaskAddToPath=将 es.exe 安装目录添加到系统/用户 PATH 环境变量
 zhcn.TaskAutoStart=Windows 启动时自动运行 EverySearch
 zhcn.TaskInstallService=安装 EverySearchIndex 后台服务以高速读取 NTFS $MFT 与 USN 日志（仅管理员模式）
 zhcn.KeepSettings=是否保留您的 EverySearch 设置、自定义过滤器与书签供下次安装使用？
-#endif
 
 [Tasks]
 Name: "desktopicon"; Description: "{cm:CreateDesktopIcon}"; GroupDescription: "{cm:AdditionalIcons}"; Flags: unchecked

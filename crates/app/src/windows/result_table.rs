@@ -4,7 +4,7 @@ use std::ops::Range;
 use std::sync::Arc;
 
 use everysearch_engine::{
-    Index, ParsedQuery, ResolvedItem, ResultSet, SortColumn, SortOrder, SortSpec,
+    MultiResultSet, ParsedQuery, ResolvedItem, SortColumn, SortOrder, SortSpec,
 };
 use everysearch_ui::components::highlighted_text;
 use everysearch_ui::theme::{self, TABLE_HEADER_H, TABLE_ROW_H, UiFont as _};
@@ -13,6 +13,7 @@ use gpui::{
     Window, div, img, prelude::*, px,
 };
 
+use crate::i18n;
 use crate::settings::ColumnWidths;
 use crate::state::AppState;
 use crate::windows::{format_modified, format_size, parent_path_string};
@@ -69,6 +70,7 @@ pub(crate) fn render_header<T: 'static>(
             .child(format!("{title}{arrow}"))
     };
 
+    let s = i18n::strings();
     div()
         .w_full()
         .h(px(TABLE_HEADER_H))
@@ -78,19 +80,19 @@ pub(crate) fn render_header<T: 'static>(
         .border_b_1()
         .border_color(theme::border_strong())
         .ui_font()
-        .child(col_hdr("hdr-name", "Name", SortColumn::Name, widths.name, false))
-        .child(col_hdr("hdr-path", "Path", SortColumn::Path, widths.path, false))
+        .child(col_hdr("hdr-name", s.col_name, SortColumn::Name, widths.name, false))
+        .child(col_hdr("hdr-path", s.col_path, SortColumn::Path, widths.path, false))
         .child(col_hdr(
             "hdr-ext",
-            "Ext",
+            s.col_ext,
             SortColumn::Extension,
             widths.extension,
             false,
         ))
-        .child(col_hdr("hdr-size", "Size", SortColumn::Size, widths.size, true))
+        .child(col_hdr("hdr-size", s.col_size, SortColumn::Size, widths.size, true))
         .child(col_hdr(
             "hdr-dm",
-            "Date Modified",
+            s.col_dm,
             SortColumn::DateModified,
             widths.date_modified,
             false,
@@ -113,8 +115,7 @@ pub(crate) struct RowCallbacks<T> {
 )]
 pub(crate) fn render_rows<T: 'static>(
     state: &Arc<AppState>,
-    results: &ResultSet,
-    snapshot: Option<&Index>,
+    results: &MultiResultSet,
     parsed_query: Option<&ParsedQuery>,
     widths: &ColumnWidths,
     selected_row: Option<usize>,
@@ -126,7 +127,7 @@ pub(crate) fn render_rows<T: 'static>(
 ) -> Vec<AnyElement> {
     let mut rows = Vec::with_capacity(range.len());
     for row_ix in range {
-        let Some(item) = results.resolve_row(snapshot, row_ix) else {
+        let Some(item) = results.resolve_row(row_ix) else {
             continue;
         };
         let is_selected = selected_row == Some(row_ix);

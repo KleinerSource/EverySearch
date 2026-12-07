@@ -49,6 +49,8 @@ pub use index::{AllSearchOpts, Index, IndexHit, Search, SearchResult};
 pub use index_query::{Clock, Kind, NameMatch, TypeFilter};
 pub use index_service::{IndexOptions, IndexService, IndexStatus, Rebuild};
 pub use query::{OrPrecedence, ParsedQuery, QueryAtom, QueryExpr, QueryModifiers};
-pub use sort::{OverlayHit, ResolvedItem, ResultSet, SortColumn, SortOrder, SortSpec};
+pub use sort::{
+    MultiResultSet, OverlayHit, ResolvedItem, ResultSet, SortColumn, SortOrder, SortSpec,
+};
 #[cfg(windows)]
 pub use wide::wide;

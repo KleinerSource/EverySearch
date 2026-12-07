@@ -1,5 +1,5 @@
-//! Shared application state: live index service, caches (icons, previews, dir sizes), settings,
-//! filters, bookmarks, frecency ranking, and async workers.
+//! Shared application state: live local & network index services, caches (icons, previews, dir
+//! sizes), settings, filters, bookmarks, frecency ranking, auto-updater, and async workers.
 
 use std::collections::{HashMap, HashSet};
 use std::fs::{self, File};
@@ -14,10 +14,15 @@ use everysearch_engine::dirsize::dir_size;
 use everysearch_engine::frecency::{Frecency, Visit};
 use everysearch_engine::office::{self, office_kind};
 use everysearch_engine::{
-    BookmarkStore, Clock, FilterStore, IndexOptions, IndexService, RealFs, content, pdf_text,
+    BookmarkStore, Clock, FilterStore, IndexHit, IndexOptions, IndexService, MultiResultSet,
+    NameMatch, OrPrecedence, QueryModifiers, RealFs, ResultSet, SortSpec, content, pdf_text,
 };
 use everysearch_indexd::client::ServiceJournal;
 use everysearch_platform::paths;
+use everysearch_platform::windows::drives::{
+    VolumeInfo, VolumeKind, discover_all_volumes, is_network_path, is_root_reachable,
+    logical_drive_mask, mapped_unc_target, normalize_volume_root,
+};
 use everysearch_platform::windows::icons::{IconPixels, discover_fixed_volumes, file_icon};
 use everysearch_platform::windows::power::can_build_now;
 use gpui::RenderImage;
@@ -29,10 +34,17 @@ use crate::build_info;
 use crate::settings::Settings;
 use crate::update::{self, UpdateStatus};
 
+/// Maximum indexed items per network share/drive to keep SMB/NAS scans bounded.
+const NET_MAX_ITEMS: usize = 500_000;
+/// Concurrent directory-walking threads per network drive (gentle on NAS).
+const NET_THREADS: usize = 4;
+
 /// Events delivered from background workers, tray icon, global hotkeys, and IPC pipe to GPUI.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) enum UiEvent {
     IndexChanged,
+    DrivesChanged,
+    LanguageChanged,
     ToggleMain,
     ShowMain,
     ShowMainWithQuery(String),
@@ -44,6 +56,15 @@ pub(crate) enum UiEvent {
     DirSizesReady,
     UpdateChanged,
     Quit,
+}
+
+/// Non-textual preview status notes rendered in active UI language.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum PreviewNote {
+    EmptyFolder,
+    CannotOpen,
+    EmptyFile,
+    Binary(usize),
 }
 
 /// Asynchronous preview payload for the currently selected item.
@@ -61,9 +82,37 @@ pub(crate) enum PreviewData {
         truncated: bool,
         match_line: Option<usize>,
     },
-    Metadata {
-        note: String,
-    },
+    Metadata(PreviewNote),
+}
+
+/// Aggregated index status across local volumes and mounted/configured network drives.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(crate) struct CombinedIndexStatus {
+    pub(crate) count: Option<usize>,
+    pub(crate) scanning: Option<usize>,
+    pub(crate) live: bool,
+    pub(crate) network_total: usize,
+    pub(crate) network_online: usize,
+    pub(crate) network_offline: usize,
+}
+
+/// Per-network-root status snapshot rendered in Settings.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct NetworkVolumeState {
+    pub(crate) root: PathBuf,
+    pub(crate) unc_target: Option<String>,
+    pub(crate) online: bool,
+    pub(crate) count: Option<usize>,
+    pub(crate) scanning: Option<usize>,
+}
+
+struct NetworkIndexEntry {
+    root: PathBuf,
+    unc_target: Option<String>,
+    skip_build_dirs: bool,
+    exclusions: Vec<PathBuf>,
+    online: bool,
+    service: Arc<IndexService>,
 }
 
 #[derive(Serialize, Deserialize)]
@@ -84,7 +133,10 @@ struct PreviewJob {
 
 /// Shared state across the Main Window, Quick Launcher, and IPC server.
 pub(crate) struct AppState {
-    pub(crate) index: IndexService,
+    local_index: RwLock<Arc<IndexService>>,
+    network_indexes: RwLock<Vec<NetworkIndexEntry>>,
+    detected_volumes: RwLock<Vec<VolumeInfo>>,
+    network_reconcile_gen: AtomicU64,
     pub(crate) settings: RwLock<Settings>,
     pub(crate) filters: RwLock<FilterStore>,
     pub(crate) bookmarks: RwLock<BookmarkStore>,
@@ -105,7 +157,7 @@ pub(crate) struct AppState {
 }
 
 impl AppState {
-    /// Initializes persistent stores, starts [`IndexService`], and spawns background workers.
+    /// Initializes persistent stores, starts local & network [`IndexService`]s, and spawns workers.
     pub(crate) fn new(ui_tx: flume::Sender<UiEvent>) -> Arc<Self> {
         let settings = Settings::load_default();
         let filters = paths::filters_file()
@@ -113,40 +165,19 @@ impl AppState {
         let bookmarks = paths::bookmarks_file()
             .map_or_else(BookmarkStore::default, |p| BookmarkStore::load_or_default(&p));
         let frecency = load_frecency();
+        let detected = discover_all_volumes();
 
-        let roots = if settings.volumes.is_empty() {
-            discover_fixed_volumes()
-        } else {
-            settings.volumes.clone()
-        };
-        let threads = std::thread::available_parallelism()
-            .map_or(4, NonZero::get)
-            .clamp(2, 8);
-        let opts = IndexOptions {
-            roots,
-            cache: paths::index_cache_file(),
-            threads,
-            thread_init: Arc::new(|| {}),
-            refresh_after: Duration::from_secs(3600),
-            journal: Some(Arc::new(ServiceJournal::new())),
-            can_build: Arc::new(can_build_now),
-            skip_build_dirs: settings.skip_build_dirs,
-            passive: false,
-            excluded: settings.exclusions.clone(),
-            max_items: None,
-            incremental: false,
-        };
-        let index_tx = ui_tx.clone();
-        let index = IndexService::start(Arc::new(RealFs), opts, move || {
-            let _ = index_tx.send(UiEvent::IndexChanged);
-        });
+        let local_svc = Self::start_local_index(&settings, &ui_tx);
 
         let (icon_tx, icon_rx) = flume::bounded::<(String, PathBuf)>(128);
         let (preview_tx, preview_rx) = flume::unbounded::<PreviewJob>();
         let (dir_size_tx, dir_size_rx) = flume::bounded::<PathBuf>(64);
 
         let state = Arc::new(Self {
-            index,
+            local_index: RwLock::new(local_svc),
+            network_indexes: RwLock::new(Vec::new()),
+            detected_volumes: RwLock::new(detected),
+            network_reconcile_gen: AtomicU64::new(0),
             settings: RwLock::new(settings),
             filters: RwLock::new(filters),
             bookmarks: RwLock::new(bookmarks),
@@ -169,12 +200,376 @@ impl AppState {
         spawn_icon_worker(&state, icon_rx);
         spawn_preview_worker(&state, preview_rx);
         spawn_dir_size_worker(&state, dir_size_rx);
+        spawn_drive_watcher(&state);
+
+        state.reconcile_network_indexes(false);
 
         if state.settings.read().auto_check_updates {
             state.check_for_updates(false);
         }
 
         state
+    }
+
+    fn start_local_index(settings: &Settings, ui_tx: &flume::Sender<UiEvent>) -> Arc<IndexService> {
+        let mut roots: Vec<PathBuf> = settings
+            .volumes
+            .iter()
+            .map(|p| normalize_volume_root(p))
+            .filter(|p| !p.as_os_str().is_empty() && !is_network_path(p))
+            .collect();
+        if roots.is_empty() {
+            roots = discover_fixed_volumes();
+        }
+        let threads = std::thread::available_parallelism()
+            .map_or(4, NonZero::get)
+            .clamp(2, 8);
+        let opts = IndexOptions {
+            roots,
+            cache: paths::index_cache_file(),
+            threads,
+            thread_init: Arc::new(|| {}),
+            refresh_after: Duration::from_secs(3600),
+            journal: Some(Arc::new(ServiceJournal::new())),
+            can_build: Arc::new(can_build_now),
+            skip_build_dirs: settings.skip_build_dirs,
+            passive: false,
+            excluded: settings.exclusions.clone(),
+            max_items: None,
+            incremental: false,
+        };
+        let index_tx = ui_tx.clone();
+        Arc::new(IndexService::start(Arc::new(RealFs), opts, move || {
+            let _ = index_tx.send(UiEvent::IndexChanged);
+        }))
+    }
+
+    /// Computes active `(normalized_root, unc_target)` network roots from user settings & detected volumes.
+    pub(crate) fn effective_network_roots(
+        settings: &Settings,
+        detected: &[VolumeInfo],
+    ) -> Vec<(PathBuf, Option<String>)> {
+        let disabled: HashSet<String> = settings
+            .disabled_network_volumes
+            .iter()
+            .map(|p| path_norm_key(&normalize_volume_root(p)))
+            .collect();
+
+        let mut out: Vec<(PathBuf, Option<String>)> = Vec::new();
+        let mut seen_roots: HashSet<String> = HashSet::new();
+        let mut seen_uncs: HashSet<String> = HashSet::new();
+
+        let unc_for = |root: &Path| -> Option<String> {
+            let rk = path_norm_key(root);
+            detected
+                .iter()
+                .find(|v| path_norm_key(&v.root) == rk)
+                .and_then(|v| v.unc_target.clone())
+                .or_else(|| mapped_unc_target(root).map(|(u, _)| u))
+                .or_else(|| {
+                    let s = root.to_string_lossy();
+                    s.starts_with(r"\\").then(|| s.into_owned())
+                })
+        };
+
+        for manual in &settings.network_volumes {
+            let norm = normalize_volume_root(manual);
+            if norm.as_os_str().is_empty() {
+                continue;
+            }
+            let rk = path_norm_key(&norm);
+            if disabled.contains(&rk) || !seen_roots.insert(rk) {
+                continue;
+            }
+            let unc = unc_for(&norm);
+            if let Some(u) = &unc {
+                seen_uncs.insert(path_norm_key(Path::new(u)));
+            }
+            out.push((norm, unc));
+        }
+
+        if settings.auto_index_network {
+            for vol in detected {
+                if vol.kind != VolumeKind::Network {
+                    continue;
+                }
+                let norm = normalize_volume_root(&vol.root);
+                let rk = path_norm_key(&norm);
+                if disabled.contains(&rk) || seen_roots.contains(&rk) {
+                    continue;
+                }
+                if let Some(unc) = &vol.unc_target {
+                    let uk = path_norm_key(Path::new(unc));
+                    if seen_uncs.contains(&uk) {
+                        continue;
+                    }
+                    seen_uncs.insert(uk);
+                }
+                seen_roots.insert(rk);
+                out.push((norm, vol.unc_target.clone()));
+            }
+        }
+
+        out
+    }
+
+    /// Reconciles per-network-root [`IndexService`]s with settings and detected drives without
+    /// rebuilding unaffected roots or blocking the UI thread.
+    pub(crate) fn reconcile_network_indexes(self: &Arc<Self>, reprobe_offline: bool) {
+        let reconcile_gen = self.network_reconcile_gen.fetch_add(1, Ordering::AcqRel) + 1;
+        let settings = self.settings.read().clone();
+        let detected = self.detected_volumes.read().clone();
+        let wanted = Self::effective_network_roots(&settings, &detected);
+        let skip_build = settings.skip_build_dirs;
+        let exclusions = settings.exclusions;
+
+        let mut missing = Vec::new();
+        {
+            let mut active = self.network_indexes.write();
+            active.retain(|entry| {
+                if reprobe_offline && !entry.online {
+                    return false;
+                }
+                wanted.iter().any(|(r, unc)| {
+                    path_norm_key(&entry.root) == path_norm_key(r)
+                        && entry.unc_target.as_deref().map(str::to_ascii_lowercase)
+                            == unc.as_deref().map(str::to_ascii_lowercase)
+                        && entry.skip_build_dirs == skip_build
+                        && entry.exclusions == exclusions
+                })
+            });
+
+            for (root, unc) in wanted {
+                let exists = active
+                    .iter()
+                    .any(|e| path_norm_key(&e.root) == path_norm_key(&root));
+                if !exists {
+                    missing.push((root, unc));
+                }
+            }
+            drop(active);
+        }
+
+        if missing.is_empty() {
+            let _ = self.ui_tx.send(UiEvent::IndexChanged);
+            return;
+        }
+
+        for (root, unc_target) in missing {
+            let weak = Arc::downgrade(self);
+            let exclusions_cloned = exclusions.clone();
+            let _ = std::thread::Builder::new()
+                .name("everysearch-net-init".into())
+                .spawn(move || {
+                    let reachable = is_root_reachable(&root);
+                    let Some(state) = weak.upgrade() else {
+                        return;
+                    };
+                    if state.network_reconcile_gen.load(Ordering::Acquire) != reconcile_gen {
+                        return;
+                    }
+                    let hash = net_cache_hash(&root, unc_target.as_deref());
+                    let cache = paths::network_index_cache_file(&hash);
+                    let opts = IndexOptions {
+                        roots: vec![root.clone()],
+                        cache,
+                        threads: NET_THREADS,
+                        thread_init: Arc::new(|| {}),
+                        refresh_after: Duration::from_hours(6),
+                        journal: None,
+                        can_build: Arc::new(can_build_now),
+                        skip_build_dirs: skip_build,
+                        passive: !reachable,
+                        excluded: exclusions_cloned.clone(),
+                        max_items: Some(NET_MAX_ITEMS),
+                        incremental: true,
+                    };
+                    let tx = state.ui_tx.clone();
+                    let svc = Arc::new(IndexService::start(Arc::new(RealFs), opts, move || {
+                        let _ = tx.send(UiEvent::IndexChanged);
+                    }));
+                    {
+                        let mut active = state.network_indexes.write();
+                        if state.network_reconcile_gen.load(Ordering::Acquire) != reconcile_gen {
+                            return;
+                        }
+                        if !active
+                            .iter()
+                            .any(|e| path_norm_key(&e.root) == path_norm_key(&root))
+                        {
+                            active.push(NetworkIndexEntry {
+                                root,
+                                unc_target,
+                                skip_build_dirs: skip_build,
+                                exclusions: exclusions_cloned,
+                                online: reachable,
+                                service: svc,
+                            });
+                        }
+                    }
+                    let _ = state.ui_tx.send(UiEvent::DrivesChanged);
+                    let _ = state.ui_tx.send(UiEvent::IndexChanged);
+                });
+        }
+    }
+
+    /// Re-enumerates local and network volumes and reconciles network indexes.
+    pub(crate) fn rescan_drives(self: &Arc<Self>, reprobe_offline: bool) {
+        let detected = discover_all_volumes();
+        *self.detected_volumes.write() = detected;
+        self.reconcile_network_indexes(reprobe_offline);
+        let _ = self.ui_tx.send(UiEvent::DrivesChanged);
+    }
+
+    /// Snapshot of currently detected local & network volumes.
+    pub(crate) fn detected_volumes(&self) -> Vec<VolumeInfo> {
+        self.detected_volumes.read().clone()
+    }
+
+    /// Status list of active/cached network drive index instances.
+    pub(crate) fn network_volume_states(&self) -> Vec<NetworkVolumeState> {
+        self.network_indexes
+            .read()
+            .iter()
+            .map(|entry| {
+                let st = entry.service.status();
+                NetworkVolumeState {
+                    root: entry.root.clone(),
+                    unc_target: entry.unc_target.clone(),
+                    online: entry.online,
+                    count: st.count,
+                    scanning: st.scanning,
+                }
+            })
+            .collect()
+    }
+
+    /// Combined status across local volumes and all mounted network shares.
+    pub(crate) fn index_status(&self) -> CombinedIndexStatus {
+        let local = Arc::clone(&self.local_index.read()).status();
+        let mut total_count = local.count;
+        let mut total_scan = local.scanning;
+        let mut net_total = 0usize;
+        let mut net_online = 0usize;
+        let mut net_offline = 0usize;
+
+        for entry in self.network_indexes.read().iter() {
+            net_total += 1;
+            if entry.online {
+                net_online += 1;
+            } else {
+                net_offline += 1;
+            }
+            let st = entry.service.status();
+            if let Some(c) = st.count {
+                total_count = Some(total_count.unwrap_or(0) + c);
+            }
+            if let Some(s) = st.scanning {
+                total_scan = Some(total_scan.unwrap_or(0) + s);
+            }
+        }
+
+        CombinedIndexStatus {
+            count: total_count,
+            scanning: total_scan,
+            live: local.live,
+            network_total: net_total,
+            network_online: net_online,
+            network_offline: net_offline,
+        }
+    }
+
+    /// Full-set parallel search across local and network indexes, merged cleanly.
+    #[expect(clippy::too_many_arguments, reason = "forwards query pipeline options")]
+    pub(crate) fn search_all(
+        &self,
+        query: &str,
+        clock: Clock,
+        modifiers: QueryModifiers,
+        or_prec: OrPrecedence,
+        macros: &HashMap<String, String>,
+        sort: SortSpec,
+        show_hidden: bool,
+        cancel: &AtomicBool,
+    ) -> MultiResultSet {
+        let local = Arc::clone(&self.local_index.read());
+        let nets: Vec<Arc<IndexService>> = self
+            .network_indexes
+            .read()
+            .iter()
+            .map(|e| Arc::clone(&e.service))
+            .collect();
+
+        let mut sources: Vec<(Option<Arc<everysearch_engine::Index>>, ResultSet)> =
+            Vec::with_capacity(1 + nets.len());
+
+        let local_snap = local.snapshot_index();
+        let local_res = local
+            .search_all(query, clock, modifiers, or_prec, macros, sort, show_hidden, cancel)
+            .unwrap_or_default();
+        sources.push((local_snap, local_res));
+
+        for svc in nets {
+            if cancel.load(Ordering::Relaxed) {
+                break;
+            }
+            let snap = svc.snapshot_index();
+            let res = svc
+                .search_all(query, clock, modifiers, or_prec, macros, sort, show_hidden, cancel)
+                .unwrap_or_default();
+            sources.push((snap, res));
+        }
+
+        MultiResultSet::from_sources(sources, sort)
+    }
+
+    /// Quick top-N search across local and network indexes for Quick Launcher.
+    pub(crate) fn search_until(
+        &self,
+        query: &str,
+        clock: Clock,
+        mode: NameMatch,
+        limit: usize,
+        show_hidden: bool,
+        cancel: &AtomicBool,
+    ) -> Vec<IndexHit> {
+        let local = Arc::clone(&self.local_index.read());
+        let nets: Vec<Arc<IndexService>> = self
+            .network_indexes
+            .read()
+            .iter()
+            .map(|e| Arc::clone(&e.service))
+            .collect();
+
+        let mut hits = local
+            .search_until(query, clock, mode, limit, show_hidden, cancel)
+            .unwrap_or_default();
+        for svc in nets {
+            if cancel.load(Ordering::Relaxed) {
+                break;
+            }
+            if let Some(more) = svc.search_until(query, clock, mode, limit, show_hidden, cancel) {
+                hits.extend(more);
+            }
+        }
+        hits
+    }
+
+    /// Rebuilds local index and all online network indexes (re-probing offline ones).
+    pub(crate) fn rebuild_all(self: &Arc<Self>) {
+        self.clear_dir_size_cache();
+        Arc::clone(&self.local_index.read()).rebuild();
+        let online_nets: Vec<Arc<IndexService>> = self
+            .network_indexes
+            .read()
+            .iter()
+            .filter(|e| e.online)
+            .map(|e| Arc::clone(&e.service))
+            .collect();
+        for svc in online_nets {
+            svc.rebuild();
+        }
+        self.rescan_drives(true);
     }
 
     /// Current Unix timestamp + local UTC offset for date math in queries.
@@ -189,19 +584,30 @@ impl AppState {
         }
     }
 
-    /// Saves updated settings to disk and triggers index rebuild if volumes/exclusions changed.
-    pub(crate) fn update_settings(&self, next: Settings) {
-        let rebuild = {
+    /// Saves updated settings to disk and hot-reloads affected local / network index services.
+    pub(crate) fn update_settings(self: &Arc<Self>, next: Settings) {
+        let (reload_local, reload_net, saved) = {
             let mut cur = self.settings.write();
-            let changed_index = cur.volumes != next.volumes
+            let local_changed = cur.volumes != next.volumes
+                || cur.exclusions != next.exclusions
+                || cur.skip_build_dirs != next.skip_build_dirs;
+            let net_changed = cur.auto_index_network != next.auto_index_network
+                || cur.network_volumes != next.network_volumes
+                || cur.disabled_network_volumes != next.disabled_network_volumes
                 || cur.exclusions != next.exclusions
                 || cur.skip_build_dirs != next.skip_build_dirs;
             *cur = next;
             cur.save_default();
-            changed_index
+            (local_changed, net_changed, cur.clone())
         };
-        if rebuild {
-            self.index.rebuild();
+        if reload_local {
+            let fresh = Self::start_local_index(&saved, &self.ui_tx);
+            *self.local_index.write() = fresh;
+            self.clear_dir_size_cache();
+            let _ = self.ui_tx.send(UiEvent::IndexChanged);
+        }
+        if reload_net {
+            self.reconcile_network_indexes(false);
         }
     }
 
@@ -271,6 +677,29 @@ impl AppState {
         let inserted = self.dir_size_inflight.lock().insert(dir.to_path_buf());
         if inserted {
             let _ = self.dir_size_tx.try_send(dir.to_path_buf());
+        }
+        None
+    }
+
+    fn child_dir_sizes_any(
+        &self,
+        parent: &Path,
+        cancel: &AtomicBool,
+    ) -> Option<Vec<(String, everysearch_engine::dirsize::DirSize)>> {
+        let local = Arc::clone(&self.local_index.read());
+        if let Some(children) = local.child_dir_sizes(parent, cancel) {
+            return Some(children);
+        }
+        let nets: Vec<Arc<IndexService>> = self
+            .network_indexes
+            .read()
+            .iter()
+            .map(|e| Arc::clone(&e.service))
+            .collect();
+        for svc in nets {
+            if let Some(children) = svc.child_dir_sizes(parent, cancel) {
+                return Some(children);
+            }
         }
         None
     }
@@ -435,6 +864,49 @@ impl AppState {
     }
 }
 
+fn path_norm_key(p: &Path) -> String {
+    normalize_volume_root(p)
+        .to_string_lossy()
+        .to_ascii_lowercase()
+}
+
+fn net_cache_hash(root: &Path, unc: Option<&str>) -> String {
+    let mut h: u64 = 0xcbf2_9ce4_8422_2325;
+    for b in path_norm_key(root).as_bytes() {
+        h ^= u64::from(*b);
+        h = h.wrapping_mul(0x0100_0000_01b3);
+    }
+    if let Some(u) = unc {
+        h ^= u64::from(b'|');
+        h = h.wrapping_mul(0x0100_0000_01b3);
+        for b in u.to_ascii_lowercase().as_bytes() {
+            h ^= u64::from(*b);
+            h = h.wrapping_mul(0x0100_0000_01b3);
+        }
+    }
+    format!("{h:016x}")
+}
+
+fn spawn_drive_watcher(state: &Arc<AppState>) {
+    let weak = Arc::downgrade(state);
+    let _ = std::thread::Builder::new()
+        .name("everysearch-drive-watch".into())
+        .spawn(move || {
+            let mut prev_mask = logical_drive_mask();
+            loop {
+                std::thread::sleep(Duration::from_secs(15));
+                let Some(st) = weak.upgrade() else {
+                    break;
+                };
+                let mask = logical_drive_mask();
+                if mask != prev_mask {
+                    prev_mask = mask;
+                    st.rescan_drives(false);
+                }
+            }
+        });
+}
+
 fn load_frecency() -> Frecency {
     let now = SystemTime::now()
         .duration_since(UNIX_EPOCH)
@@ -519,7 +991,7 @@ fn spawn_dir_size_worker(state: &Arc<AppState>, rx: flume::Receiver<PathBuf>) {
                 };
                 let cancel = Arc::clone(&state.dir_size_cancel);
                 if let Some(parent) = dir.parent()
-                    && let Some(children) = state.index.child_dir_sizes(parent, &cancel)
+                    && let Some(children) = state.child_dir_sizes_any(parent, &cancel)
                 {
                     {
                         let mut map = state.dir_sizes.write();
@@ -531,7 +1003,10 @@ fn spawn_dir_size_worker(state: &Arc<AppState>, rx: flume::Receiver<PathBuf>) {
                     let _ = state.ui_tx.send(UiEvent::DirSizesReady);
                     continue;
                 }
-                if let Some(sz) = dir_size(&RealFs, &dir, &cancel) {
+                // Avoid walking unindexed SMB/NAS shares on table scroll.
+                if !is_network_path(&dir)
+                    && let Some(sz) = dir_size(&RealFs, &dir, &cancel)
+                {
                     {
                         let mut map = state.dir_sizes.write();
                         if map.len() > 4096 {
@@ -580,10 +1055,7 @@ fn build_preview(state: &AppState, job: &PreviewJob) -> PreviewData {
     let path = &job.path;
     if job.is_dir {
         let mut lines = Vec::new();
-        if let Some(children) = state
-            .index
-            .child_dir_sizes(path, &AtomicBool::new(false))
-        {
+        if let Some(children) = state.child_dir_sizes_any(path, &AtomicBool::new(false)) {
             for (name, sz) in children.into_iter().take(24) {
                 lines.push(format!("[DIR]  {name:<36}  {} bytes", sz.bytes));
             }
@@ -598,9 +1070,7 @@ fn build_preview(state: &AppState, job: &PreviewJob) -> PreviewData {
             }
         }
         return if lines.is_empty() {
-            PreviewData::Metadata {
-                note: "Empty folder (or contents inaccessible).".to_owned(),
-            }
+            PreviewData::Metadata(PreviewNote::EmptyFolder)
         } else {
             PreviewData::Text {
                 lines,
@@ -690,23 +1160,17 @@ fn build_preview(state: &AppState, job: &PreviewJob) -> PreviewData {
     }
 
     let Ok(mut file) = File::open(path) else {
-        return PreviewData::Metadata {
-            note: "Unable to open file for preview.".to_owned(),
-        };
+        return PreviewData::Metadata(PreviewNote::CannotOpen);
     };
     let mut buf = vec![0u8; MAX_PREVIEW_BYTES];
     let n = file.read(&mut buf).unwrap_or(0);
     buf.truncate(n);
     if buf.is_empty() {
-        return PreviewData::Metadata {
-            note: "0-byte empty file.".to_owned(),
-        };
+        return PreviewData::Metadata(PreviewNote::EmptyFile);
     }
     let probe = &buf[..buf.len().min(8192)];
     if probe.contains(&0) {
-        return PreviewData::Metadata {
-            note: format!("Binary file ({n} bytes read)."),
-        };
+        return PreviewData::Metadata(PreviewNote::Binary(n));
     }
     let text = String::from_utf8_lossy(&buf);
     let mut lines: Vec<String> = text.lines().take(350).map(str::to_owned).collect();

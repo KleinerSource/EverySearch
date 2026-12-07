@@ -4,8 +4,11 @@ use std::fs;
 use std::path::{Path, PathBuf};
 
 use everysearch_platform::paths;
+use everysearch_platform::windows::drives::{is_network_path, normalize_volume_root};
 use everysearch_ui::theme::ThemeMode;
 use serde::{Deserialize, Serialize};
+
+use crate::i18n::Language;
 
 /// Saved column widths (in logical pixels) for the Classic Main Window result table.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
@@ -40,8 +43,14 @@ impl Default for ColumnWidths {
 #[serde(default)]
 #[expect(clippy::struct_excessive_bools, reason = "independent user toggles")]
 pub(crate) struct Settings {
-    /// Indexed volume roots (defaults to all fixed local drives discovered at first launch).
+    /// Indexed local volume roots (defaults to all fixed local drives discovered at first launch).
     pub(crate) volumes: Vec<PathBuf>,
+    /// Automatically discover and index mapped Windows network drives / connected UNC shares.
+    pub(crate) auto_index_network: bool,
+    /// Manually added network drives or UNC shares (e.g. `Z:\`, `\\nas\share`).
+    pub(crate) network_volumes: Vec<PathBuf>,
+    /// Auto-discovered network drives explicitly disabled by the user.
+    pub(crate) disabled_network_volumes: Vec<PathBuf>,
     /// Folder paths whose contents are excluded from indexing.
     pub(crate) exclusions: Vec<PathBuf>,
     /// Skip common build/package cache directories (`node_modules`, `target`, `.git`, etc.).
@@ -56,6 +65,8 @@ pub(crate) struct Settings {
     pub(crate) minimize_to_tray: bool,
     /// UI color theme.
     pub(crate) theme: ThemeMode,
+    /// UI display language (`system`, `en`, or `zh_cn`).
+    pub(crate) language: Language,
     /// Automatically check GitHub Releases for updates every 24h.
     pub(crate) auto_check_updates: bool,
     /// Unix timestamp (seconds) of the last update check.
@@ -72,6 +83,9 @@ impl Default for Settings {
     fn default() -> Self {
         Self {
             volumes: everysearch_platform::windows::icons::discover_fixed_volumes(),
+            auto_index_network: true,
+            network_volumes: Vec::new(),
+            disabled_network_volumes: Vec::new(),
             exclusions: Vec::new(),
             skip_build_dirs: true,
             show_hidden: false,
@@ -79,6 +93,7 @@ impl Default for Settings {
             show_folder_sizes: true,
             minimize_to_tray: true,
             theme: ThemeMode::System,
+            language: Language::System,
             auto_check_updates: true,
             last_update_check_secs: 0,
             main_hotkey: "ctrl-alt-f".to_owned(),
@@ -95,6 +110,22 @@ impl Settings {
             return Self::default();
         };
         let mut parsed: Self = serde_json::from_str(&raw).unwrap_or_default();
+        // Migrate any legacy network roots stored in `volumes` into `network_volumes`.
+        let mut local_only = Vec::with_capacity(parsed.volumes.len());
+        for v in parsed.volumes.drain(..) {
+            let norm = normalize_volume_root(&v);
+            if norm.as_os_str().is_empty() {
+                continue;
+            }
+            if is_network_path(&norm) {
+                if !parsed.network_volumes.contains(&norm) {
+                    parsed.network_volumes.push(norm);
+                }
+            } else if !local_only.contains(&norm) {
+                local_only.push(norm);
+            }
+        }
+        parsed.volumes = local_only;
         if parsed.volumes.is_empty() {
             parsed.volumes = everysearch_platform::windows::icons::discover_fixed_volumes();
         }

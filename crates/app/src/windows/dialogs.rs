@@ -1,5 +1,5 @@
-//! Modal dialogs: Settings (volumes, exclusions, EverySearchIndex UAC service, hotkeys, theme)
-//! and Filter & Bookmark Manager.
+//! Modal dialogs: Settings (volumes, network drives & UNC shares, exclusions, theme, language,
+//! global hotkeys, EverySearchIndex UAC service, updates) and Filter & Bookmark Manager.
 
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
@@ -7,6 +7,7 @@ use std::sync::Arc;
 use everysearch_engine::{BookmarkDef, FilterDef, SortSpec};
 use everysearch_indexd::client::{installed, installed_version};
 use everysearch_platform::hotkey::Chord;
+use everysearch_platform::windows::drives::{VolumeKind, is_network_path, normalize_volume_root};
 use everysearch_platform::windows::shell::{launch_elevated_indexd, open_item};
 use everysearch_ui::components::{action_button, modal_shell, pill_toggle, status_pill};
 use everysearch_ui::text_input::TextInput;
@@ -14,6 +15,7 @@ use everysearch_ui::theme::{self, ThemeMode};
 use gpui::{AnyElement, Entity, FontWeight, Styled as _, div, prelude::*, px};
 
 use crate::build_info;
+use crate::i18n::{self, Language};
 use crate::settings::Settings;
 use crate::state::AppState;
 use crate::update::UpdateStatus;
@@ -39,8 +41,12 @@ pub(crate) struct DialogInputs {
 }
 
 impl DialogInputs {
-    pub(crate) fn new(cx: &mut gpui::Context<crate::windows::main_window::MainWindow>, settings: &Settings) -> Self {
-        let folder_input = cx.new(|cx| TextInput::new(r"Add drive or exclusion path (e.g. E:\ or D:\node_modules)", cx));
+    pub(crate) fn new(
+        cx: &mut gpui::Context<crate::windows::main_window::MainWindow>,
+        settings: &Settings,
+    ) -> Self {
+        let s = i18n::strings();
+        let folder_input = cx.new(|cx| TextInput::new(s.ph_drive_or_exclude, cx));
         let main_hotkey_input = cx.new(|cx| {
             let mut inp = TextInput::new("ctrl-alt-f", cx);
             inp.set_text(settings.main_hotkey.clone(), cx);
@@ -51,10 +57,10 @@ impl DialogInputs {
             inp.set_text(settings.launcher_hotkey.clone(), cx);
             inp
         });
-        let filter_name_input = cx.new(|cx| TextInput::new("Filter Name (e.g. Rust Sources)", cx));
-        let filter_macro_input = cx.new(|cx| TextInput::new("Macro (optional, e.g. rs)", cx));
-        let filter_query_input = cx.new(|cx| TextInput::new("Filter query (e.g. ext:rs;toml)", cx));
-        let bookmark_name_input = cx.new(|cx| TextInput::new("Bookmark Name for current search", cx));
+        let filter_name_input = cx.new(|cx| TextInput::new(s.ph_filter_name, cx));
+        let filter_macro_input = cx.new(|cx| TextInput::new(s.ph_filter_macro, cx));
+        let filter_query_input = cx.new(|cx| TextInput::new(s.ph_filter_query, cx));
+        let bookmark_name_input = cx.new(|cx| TextInput::new(s.ph_bookmark_name, cx));
         Self {
             folder_input,
             main_hotkey_input,
@@ -66,6 +72,29 @@ impl DialogInputs {
             status_note: None,
         }
     }
+
+    pub(crate) fn refresh_placeholders(
+        &self,
+        cx: &mut gpui::Context<crate::windows::main_window::MainWindow>,
+    ) {
+        let s = i18n::strings();
+        self.folder_input
+            .update(cx, |i, cx| i.set_placeholder(s.ph_drive_or_exclude, cx));
+        self.filter_name_input
+            .update(cx, |i, cx| i.set_placeholder(s.ph_filter_name, cx));
+        self.filter_macro_input
+            .update(cx, |i, cx| i.set_placeholder(s.ph_filter_macro, cx));
+        self.filter_query_input
+            .update(cx, |i, cx| i.set_placeholder(s.ph_filter_query, cx));
+        self.bookmark_name_input
+            .update(cx, |i, cx| i.set_placeholder(s.ph_bookmark_name, cx));
+    }
+}
+
+fn path_key_eq(a: &Path, b: &Path) -> bool {
+    normalize_volume_root(a)
+        .to_string_lossy()
+        .eq_ignore_ascii_case(&normalize_volume_root(b).to_string_lossy())
 }
 
 /// Renders the Settings modal overlay.
@@ -75,16 +104,17 @@ pub(crate) fn render_settings_modal(
     inputs: &DialogInputs,
     cx: &mut gpui::Context<crate::windows::main_window::MainWindow>,
 ) -> AnyElement {
+    let s = i18n::strings();
     let settings = state.settings.read().clone();
+    let detected = state.detected_volumes();
+    let net_states = state.network_volume_states();
+
     let svc_installed = installed();
     let svc_ver = installed_version();
     let svc_label = if svc_installed {
-        format!(
-            "Installed{}",
-            svc_ver.map_or_else(String::new, |v| format!(" (v{v})"))
-        )
+        i18n::fmt_svc_installed(svc_ver.as_deref())
     } else {
-        "Not installed (using folder watch fallback)".to_owned()
+        s.svc_not_installed.to_owned()
     };
     let svc_color = if svc_installed {
         theme::success()
@@ -92,9 +122,50 @@ pub(crate) fn render_settings_modal(
         theme::warning()
     };
 
-    let volumes_list = settings.volumes.iter().enumerate().fold(
+    // Detected local drives (Fixed / Removable / RamDisk) as clickable toggles.
+    let local_detected_pills = detected
+        .iter()
+        .filter(|v| v.kind != VolumeKind::Network)
+        .enumerate()
+        .fold(div().flex().flex_wrap().gap(px(6.0)), |d, (ix, vol)| {
+            let root = vol.root.clone();
+            let active = settings.volumes.iter().any(|v| path_key_eq(v, &root));
+            let label = match &vol.label {
+                Some(name) => format!("{} ({name})", root.display()),
+                None => root.display().to_string(),
+            };
+            d.child(pill_toggle(
+                format!("det-local-{ix}"),
+                label,
+                active,
+                cx.listener(move |this, _, _, cx| {
+                    let mut next = this.state.settings.read().clone();
+                    if let Some(pos) = next.volumes.iter().position(|v| path_key_eq(v, &root)) {
+                        next.volumes.remove(pos);
+                    } else {
+                        next.volumes.push(root.clone());
+                    }
+                    this.state.update_settings(next);
+                    cx.notify();
+                }),
+            ))
+        });
+
+    // Extra manually added local roots not in detected local drives.
+    let custom_local_roots: Vec<PathBuf> = settings
+        .volumes
+        .iter()
+        .filter(|v| {
+            !detected
+                .iter()
+                .any(|d| d.kind != VolumeKind::Network && path_key_eq(v, &d.root))
+        })
+        .cloned()
+        .collect();
+    let custom_local_list = custom_local_roots.iter().enumerate().fold(
         div().flex().flex_wrap().gap(px(6.0)),
         |d, (ix, vol)| {
+            let root = vol.clone();
             let label = vol.to_string_lossy().into_owned();
             d.child(pill_toggle(
                 format!("rm-vol-{ix}"),
@@ -102,15 +173,154 @@ pub(crate) fn render_settings_modal(
                 false,
                 cx.listener(move |this, _, _, cx| {
                     let mut next = this.state.settings.read().clone();
-                    if ix < next.volumes.len() {
-                        next.volumes.remove(ix);
-                        this.state.update_settings(next);
-                        cx.notify();
-                    }
+                    next.volumes.retain(|v| !path_key_eq(v, &root));
+                    this.state.update_settings(next);
+                    cx.notify();
                 }),
             ))
         },
     );
+
+    // Build unified network drive view rows (detected mapped drives + manual UNC entries).
+    let mut net_entries: Vec<(PathBuf, Option<String>, bool)> = Vec::new();
+    for vol in detected.iter().filter(|v| v.kind == VolumeKind::Network) {
+        if !net_entries.iter().any(|(r, _, _)| path_key_eq(r, &vol.root)) {
+            net_entries.push((vol.root.clone(), vol.unc_target.clone(), false));
+        }
+    }
+    for manual in &settings.network_volumes {
+        if !net_entries.iter().any(|(r, _, _)| path_key_eq(r, manual)) {
+            let unc = manual
+                .to_string_lossy()
+                .starts_with(r"\\")
+                .then(|| manual.to_string_lossy().into_owned());
+            net_entries.push((manual.clone(), unc, true));
+        }
+    }
+
+    let network_list = if net_entries.is_empty() {
+        div()
+            .text_size(px(11.5))
+            .text_color(theme::text_muted())
+            .child(s.lbl_no_net_detected)
+            .into_any_element()
+    } else {
+        net_entries
+            .into_iter()
+            .enumerate()
+            .fold(div().flex().flex_col().gap(px(4.0)), |col, (ix, (root, unc, is_manual))| {
+                let disabled = settings
+                    .disabled_network_volumes
+                    .iter()
+                    .any(|p| path_key_eq(p, &root));
+                let manually_added = settings
+                    .network_volumes
+                    .iter()
+                    .any(|p| path_key_eq(p, &root));
+                let enabled = !disabled && (settings.auto_index_network || manually_added);
+                let live_state = net_states.iter().find(|n| path_key_eq(&n.root, &root));
+
+                let (badge_txt, badge_color) = match live_state {
+                    Some(st) if st.scanning.is_some() => (s.net_scanning.to_owned(), theme::warning()),
+                    Some(st) if st.online => (
+                        st.count
+                            .map_or_else(|| s.net_online.to_owned(), |c| format!("{} ({c})", s.net_online)),
+                        theme::success(),
+                    ),
+                    Some(_) => (s.net_offline_cached.to_owned(), theme::warning()),
+                    None => (
+                        if enabled {
+                            s.net_online.to_owned()
+                        } else {
+                            s.net_disabled.to_owned()
+                        },
+                        theme::text_muted(),
+                    ),
+                };
+
+                let title = match &unc {
+                    Some(u) if !path_key_eq(&root, Path::new(u)) => {
+                        format!("{}  →  {u}", root.display())
+                    }
+                    _ => root.display().to_string(),
+                };
+
+                let root_toggle = root.clone();
+                let root_remove = root;
+                col.child(
+                    div()
+                        .px(px(8.0))
+                        .py(px(4.0))
+                        .flex()
+                        .items_center()
+                        .justify_between()
+                        .gap(px(8.0))
+                        .rounded(theme::r_sm())
+                        .bg(theme::bg())
+                        .border_1()
+                        .border_color(theme::border())
+                        .child(
+                            div()
+                                .flex_1()
+                                .min_w_0()
+                                .text_size(px(12.0))
+                                .truncate()
+                                .child(title),
+                        )
+                        .child(
+                            div()
+                                .flex()
+                                .items_center()
+                                .gap(px(6.0))
+                                .child(status_pill(badge_txt, badge_color))
+                                .child(pill_toggle(
+                                    format!("net-tog-{ix}"),
+                                    if enabled { s.net_enabled } else { s.net_disabled },
+                                    enabled,
+                                    cx.listener(move |this, _, _, cx| {
+                                        let mut next = this.state.settings.read().clone();
+                                        let is_dis = next
+                                            .disabled_network_volumes
+                                            .iter()
+                                            .any(|p| path_key_eq(p, &root_toggle));
+                                        if is_dis || (!next.auto_index_network && !next.network_volumes.iter().any(|p| path_key_eq(p, &root_toggle))) {
+                                            next.disabled_network_volumes
+                                                .retain(|p| !path_key_eq(p, &root_toggle));
+                                            if !next.network_volumes.iter().any(|p| path_key_eq(p, &root_toggle)) {
+                                                next.network_volumes.push(root_toggle.clone());
+                                            }
+                                        } else {
+                                            next.network_volumes
+                                                .retain(|p| !path_key_eq(p, &root_toggle));
+                                            if !next.disabled_network_volumes.iter().any(|p| path_key_eq(p, &root_toggle)) {
+                                                next.disabled_network_volumes.push(root_toggle.clone());
+                                            }
+                                        }
+                                        this.state.update_settings(next);
+                                        cx.notify();
+                                    }),
+                                ))
+                                .when(is_manual, |d| {
+                                    d.child(action_button(
+                                        format!("net-rm-{ix}"),
+                                        "✕",
+                                        false,
+                                        cx.listener(move |this, _, _, cx| {
+                                            let mut next = this.state.settings.read().clone();
+                                            next.network_volumes
+                                                .retain(|p| !path_key_eq(p, &root_remove));
+                                            next.disabled_network_volumes
+                                                .retain(|p| !path_key_eq(p, &root_remove));
+                                            this.state.update_settings(next);
+                                            cx.notify();
+                                        }),
+                                    ))
+                                }),
+                        ),
+                )
+            })
+            .into_any_element()
+    };
 
     let exclusions_list = settings.exclusions.iter().enumerate().fold(
         div().flex().flex_wrap().gap(px(6.0)),
@@ -134,18 +344,60 @@ pub(crate) fn render_settings_modal(
 
     let body = div()
         .id("settings-scroll-body")
-        .max_h(px(450.0))
+        .max_h(px(460.0))
         .overflow_y_scroll()
         .flex()
         .flex_col()
         .gap(px(14.0))
         .text_size(px(12.5))
         .child(
-            section_card("Indexed Volumes & Exclusions")
-                .child(div().text_size(px(11.5)).text_color(theme::text_muted()).child("Indexed roots:"))
-                .child(volumes_list)
+            section_card(s.sec_volumes)
+                .child(div().text_size(px(11.5)).text_color(theme::text_muted()).child(s.lbl_local_drives))
+                .child(local_detected_pills)
+                .when(!custom_local_roots.is_empty(), |d| {
+                    d.child(div().pt(px(2.0)).text_size(px(11.5)).text_color(theme::text_muted()).child(s.lbl_indexed_roots))
+                        .child(custom_local_list)
+                })
+                .child(
+                    div()
+                        .pt(px(6.0))
+                        .flex()
+                        .items_center()
+                        .justify_between()
+                        .gap(px(8.0))
+                        .child(div().text_size(px(11.5)).text_color(theme::text_muted()).child(s.lbl_network_drives))
+                        .child(
+                            div()
+                                .flex()
+                                .items_center()
+                                .gap(px(6.0))
+                                .child(pill_toggle(
+                                    "opt-auto-net",
+                                    s.toggle_auto_net,
+                                    settings.auto_index_network,
+                                    cx.listener(|this, _, _, cx| {
+                                        let mut next = this.state.settings.read().clone();
+                                        next.auto_index_network = !next.auto_index_network;
+                                        this.state.update_settings(next);
+                                        cx.notify();
+                                    }),
+                                ))
+                                .child(action_button(
+                                    "btn-rescan-drives",
+                                    s.btn_detect_drives,
+                                    false,
+                                    cx.listener(|this, _, _, cx| {
+                                        this.state.rescan_drives(true);
+                                        this.dialogs.status_note =
+                                            Some(i18n::strings().note_drives_rescanned.to_owned());
+                                        cx.notify();
+                                    }),
+                                )),
+                        ),
+                )
+                .child(network_list)
                 .when(!settings.exclusions.is_empty(), |d| {
-                    d.child(div().pt(px(4.0)).text_size(px(11.5)).text_color(theme::text_muted()).child("Excluded folders:"))
+                    d.child(div().pt(px(4.0)).text_size(px(11.5)).text_color(theme::text_muted()).child(s.lbl_excluded_folders))
                         .child(exclusions_list)
                 })
                 .child(
@@ -167,21 +419,27 @@ pub(crate) fn render_settings_modal(
                                 .bg(theme::bg())
                                 .child(inputs.folder_input.clone()),
                         )
-                        .child(action_button("add-vol", "+ Drive", false, cx.listener(|this, _, _, cx| {
+                        .child(action_button("add-vol", s.btn_add_drive, false, cx.listener(|this, _, _, cx| {
                             let raw = this.dialogs.folder_input.read(cx).committed_text();
                             let trimmed = raw.trim();
                             if !trimmed.is_empty() {
-                                let pb = PathBuf::from(trimmed);
+                                let pb = normalize_volume_root(Path::new(trimmed));
                                 let mut next = this.state.settings.read().clone();
-                                if !next.volumes.contains(&pb) {
+                                if is_network_path(&pb) {
+                                    next.disabled_network_volumes
+                                        .retain(|v| !path_key_eq(v, &pb));
+                                    if !next.network_volumes.iter().any(|v| path_key_eq(v, &pb)) {
+                                        next.network_volumes.push(pb);
+                                    }
+                                } else if !next.volumes.iter().any(|v| path_key_eq(v, &pb)) {
                                     next.volumes.push(pb);
-                                    this.state.update_settings(next);
                                 }
+                                this.state.update_settings(next);
                                 this.dialogs.folder_input.update(cx, |i, cx| i.set_text("", cx));
                                 cx.notify();
                             }
                         })))
-                        .child(action_button("add-exc", "+ Exclude", false, cx.listener(|this, _, _, cx| {
+                        .child(action_button("add-exc", s.btn_add_exclude, false, cx.listener(|this, _, _, cx| {
                             let raw = this.dialogs.folder_input.read(cx).committed_text();
                             let trimmed = raw.trim();
                             if !trimmed.is_empty() {
@@ -198,31 +456,31 @@ pub(crate) fn render_settings_modal(
                 ),
         )
         .child(
-            section_card("Indexing & Behavior")
+            section_card(s.sec_behavior)
                 .child(
                     div()
                         .flex()
                         .flex_wrap()
                         .gap(px(8.0))
-                        .child(pill_toggle("opt-skip-build", "Skip Build Dirs (target/node_modules)", settings.skip_build_dirs, cx.listener(|this, _, _, cx| {
+                        .child(pill_toggle("opt-skip-build", s.toggle_skip_build, settings.skip_build_dirs, cx.listener(|this, _, _, cx| {
                             let mut next = this.state.settings.read().clone();
                             next.skip_build_dirs = !next.skip_build_dirs;
                             this.state.update_settings(next);
                             cx.notify();
                         })))
-                        .child(pill_toggle("opt-hidden", "Show Hidden/System Files", settings.show_hidden, cx.listener(|this, _, _, cx| {
+                        .child(pill_toggle("opt-hidden", s.toggle_hidden, settings.show_hidden, cx.listener(|this, _, _, cx| {
                             let mut next = this.state.settings.read().clone();
                             next.show_hidden = !next.show_hidden;
                             this.state.update_settings(next);
                             this.refresh_search(cx);
                         })))
-                        .child(pill_toggle("opt-dirsize", "Compute Folder Sizes", settings.show_folder_sizes, cx.listener(|this, _, _, cx| {
+                        .child(pill_toggle("opt-dirsize", s.toggle_dir_size, settings.show_folder_sizes, cx.listener(|this, _, _, cx| {
                             let mut next = this.state.settings.read().clone();
                             next.show_folder_sizes = !next.show_folder_sizes;
                             this.state.update_settings(next);
                             cx.notify();
                         })))
-                        .child(pill_toggle("opt-tray", "Minimize to Tray on Close", settings.minimize_to_tray, cx.listener(|this, _, _, cx| {
+                        .child(pill_toggle("opt-tray", s.toggle_tray, settings.minimize_to_tray, cx.listener(|this, _, _, cx| {
                             let mut next = this.state.settings.read().clone();
                             next.minimize_to_tray = !next.minimize_to_tray;
                             this.state.update_settings(next);
@@ -233,28 +491,39 @@ pub(crate) fn render_settings_modal(
                     div()
                         .pt(px(4.0))
                         .flex()
+                        .flex_wrap()
                         .items_center()
                         .gap(px(8.0))
-                        .child(div().text_size(px(12.0)).text_color(theme::text_muted()).child("Theme:"))
-                        .child(pill_toggle("theme-sys", "System", settings.theme == ThemeMode::System, cx.listener(|this, _, _, cx| {
+                        .child(div().text_size(px(12.0)).text_color(theme::text_muted()).child(s.lbl_theme))
+                        .child(pill_toggle("theme-sys", s.theme_system, settings.theme == ThemeMode::System, cx.listener(|this, _, _, cx| {
                             this.set_theme(ThemeMode::System, cx);
                         })))
-                        .child(pill_toggle("theme-light", "Light", settings.theme == ThemeMode::Light, cx.listener(|this, _, _, cx| {
+                        .child(pill_toggle("theme-light", s.theme_light, settings.theme == ThemeMode::Light, cx.listener(|this, _, _, cx| {
                             this.set_theme(ThemeMode::Light, cx);
                         })))
-                        .child(pill_toggle("theme-dark", "Dark", settings.theme == ThemeMode::Dark, cx.listener(|this, _, _, cx| {
+                        .child(pill_toggle("theme-dark", s.theme_dark, settings.theme == ThemeMode::Dark, cx.listener(|this, _, _, cx| {
                             this.set_theme(ThemeMode::Dark, cx);
+                        })))
+                        .child(div().pl(px(10.0)).text_size(px(12.0)).text_color(theme::text_muted()).child(s.lbl_language))
+                        .child(pill_toggle("lang-sys", s.lang_system, settings.language == Language::System, cx.listener(|this, _, _, cx| {
+                            this.set_language(Language::System, cx);
+                        })))
+                        .child(pill_toggle("lang-en", s.lang_en, settings.language == Language::En, cx.listener(|this, _, _, cx| {
+                            this.set_language(Language::En, cx);
+                        })))
+                        .child(pill_toggle("lang-zh", s.lang_zh_cn, settings.language == Language::ZhCn, cx.listener(|this, _, _, cx| {
+                            this.set_language(Language::ZhCn, cx);
                         }))),
                 ),
         )
         .child(
-            section_card("Global Hotkeys")
+            section_card(s.sec_hotkeys)
                 .child(
                     div()
                         .flex()
                         .items_center()
                         .gap(px(10.0))
-                        .child(div().w(px(120.0)).text_size(px(12.0)).child("Main Window:"))
+                        .child(div().w(px(120.0)).text_size(px(12.0)).child(s.lbl_main_window))
                         .child(
                             div()
                                 .w(px(160.0))
@@ -268,7 +537,7 @@ pub(crate) fn render_settings_modal(
                                 .bg(theme::bg())
                                 .child(inputs.main_hotkey_input.clone()),
                         )
-                        .child(div().w(px(110.0)).text_size(px(12.0)).child("Quick Launcher:"))
+                        .child(div().w(px(110.0)).text_size(px(12.0)).child(s.lbl_quick_launcher))
                         .child(
                             div()
                                 .w(px(160.0))
@@ -282,13 +551,14 @@ pub(crate) fn render_settings_modal(
                                 .bg(theme::bg())
                                 .child(inputs.launcher_hotkey_input.clone()),
                         )
-                        .child(action_button("apply-hotkeys", "Apply", false, cx.listener(|this, _, _, cx| {
+                        .child(action_button("apply-hotkeys", s.btn_apply, false, cx.listener(|this, _, _, cx| {
+                            let s = i18n::strings();
                             let main_hk = this.dialogs.main_hotkey_input.read(cx).committed_text().trim().to_owned();
                             let launch_hk = this.dialogs.launcher_hotkey_input.read(cx).committed_text().trim().to_owned();
                             if (!main_hk.is_empty() && Chord::parse(&main_hk).is_none())
                                 || (!launch_hk.is_empty() && Chord::parse(&launch_hk).is_none())
                             {
-                                this.dialogs.status_note = Some("Invalid hotkey syntax (example: ctrl-alt-f, alt-space)".to_owned());
+                                this.dialogs.status_note = Some(s.note_invalid_hotkey.to_owned());
                                 cx.notify();
                                 return;
                             }
@@ -296,13 +566,13 @@ pub(crate) fn render_settings_modal(
                             next.main_hotkey = main_hk;
                             next.launcher_hotkey = launch_hk;
                             this.state.update_settings(next);
-                            this.dialogs.status_note = Some("Hotkeys saved (re-applied on next launch or restart).".to_owned());
+                            this.dialogs.status_note = Some(s.note_hotkeys_saved.to_owned());
                             cx.notify();
                         }))),
                 ),
         )
         .child(
-            section_card("NTFS / ReFS MFT Service (EverySearchIndex)")
+            section_card(s.sec_service)
                 .child(status_pill(svc_label, svc_color))
                 .child(
                     div()
@@ -310,30 +580,37 @@ pub(crate) fn render_settings_modal(
                         .flex()
                         .flex_wrap()
                         .gap(px(8.0))
-                        .child(action_button("svc-install", if svc_installed { "Reinstall / Update (UAC)" } else { "Install Service (UAC)" }, false, cx.listener(|this, _, _, cx| {
-                            let ok = launch_elevated_indexd("install");
-                            this.dialogs.status_note = Some(if ok {
-                                "Elevated service installer launched.".to_owned()
-                            } else {
-                                "UAC elevation cancelled or failed.".to_owned()
-                            });
-                            cx.notify();
-                        })))
+                        .child(action_button(
+                            "svc-install",
+                            if svc_installed { s.btn_svc_reinstall } else { s.btn_svc_install },
+                            false,
+                            cx.listener(|this, _, _, cx| {
+                                let s = i18n::strings();
+                                let ok = launch_elevated_indexd("install");
+                                this.dialogs.status_note = Some(if ok {
+                                    s.note_svc_install_ok.to_owned()
+                                } else {
+                                    s.note_uac_failed.to_owned()
+                                });
+                                cx.notify();
+                            }),
+                        ))
                         .when(svc_installed, |d| {
-                            d.child(action_button("svc-uninstall", "Uninstall Service (UAC)", false, cx.listener(|this, _, _, cx| {
+                            d.child(action_button("svc-uninstall", s.btn_svc_uninstall, false, cx.listener(|this, _, _, cx| {
+                                let s = i18n::strings();
                                 let ok = launch_elevated_indexd("uninstall");
                                 this.dialogs.status_note = Some(if ok {
-                                    "Elevated service uninstaller launched.".to_owned()
+                                    s.note_svc_uninstall_ok.to_owned()
                                 } else {
-                                    "UAC elevation cancelled or failed.".to_owned()
+                                    s.note_uac_failed.to_owned()
                                 });
                                 cx.notify();
                             })))
                         })
-                        .child(action_button("svc-rebuild", "Force Rebuild Index", true, cx.listener(|this, _, _, cx| {
-                            this.state.index.rebuild();
-                            this.state.clear_dir_size_cache();
-                            this.dialogs.status_note = Some("Full index rebuild triggered.".to_owned());
+                        .child(action_button("svc-rebuild", s.btn_rebuild_index, true, cx.listener(|this, _, _, cx| {
+                            this.state.rebuild_all();
+                            this.dialogs.status_note =
+                                Some(i18n::strings().note_rebuild_triggered.to_owned());
                             cx.notify();
                         }))),
                 )
@@ -351,8 +628,8 @@ pub(crate) fn render_settings_modal(
     let entity = cx.entity().downgrade();
     modal_shell(
         "settings-modal",
-        "EverySearch Settings",
-        720.0,
+        s.settings_title,
+        740.0,
         move |_, cx| {
             let _ = entity.update(cx, |this, cx| {
                 this.active_dialog = ActiveDialog::None;
@@ -364,7 +641,7 @@ pub(crate) fn render_settings_modal(
             div()
                 .flex()
                 .gap(px(8.0))
-                .child(action_button("settings-done", "Done", true, close_btn))
+                .child(action_button("settings-done", s.settings_done, true, close_btn))
                 .into_any_element(),
         ),
     )
@@ -380,6 +657,7 @@ pub(crate) fn render_filter_manager_modal(
     current_sort: SortSpec,
     cx: &mut gpui::Context<crate::windows::main_window::MainWindow>,
 ) -> AnyElement {
+    let s = i18n::strings();
     let filters = state.filters.read().filters.clone();
     let bookmarks = state.bookmarks.read().bookmarks.clone();
     let current_query = current_query.to_owned();
@@ -412,7 +690,7 @@ pub(crate) fn render_filter_manager_modal(
                             div()
                                 .text_size(px(12.5))
                                 .font_weight(FontWeight::MEDIUM)
-                                .child(f.name.clone()),
+                                .child(i18n::builtin_filter_label(&f.id, &f.name)),
                         )
                         .when(!f.macro_name.is_empty(), |d| {
                             d.child(
@@ -435,7 +713,7 @@ pub(crate) fn render_filter_manager_modal(
                         .gap(px(6.0))
                         .child(action_button(
                             format!("use-flt-{}", f.id),
-                            "Use",
+                            s.fm_use,
                             false,
                             cx.listener(move |this, _, _, cx| {
                                 this.active_filter_id.clone_from(&fid);
@@ -446,7 +724,7 @@ pub(crate) fn render_filter_manager_modal(
                         .when(!f.builtin, |d| {
                             d.child(action_button(
                                 format!("del-flt-{}", f.id),
-                                "Delete",
+                                s.fm_delete,
                                 false,
                                 cx.listener(move |this, _, _, cx| {
                                     {
@@ -483,7 +761,12 @@ pub(crate) fn render_filter_manager_modal(
                         .flex()
                         .items_center()
                         .gap(px(8.0))
-                        .child(div().text_size(px(12.5)).font_weight(FontWeight::MEDIUM).child(b.name.clone()))
+                        .child(
+                            div()
+                                .text_size(px(12.5))
+                                .font_weight(FontWeight::MEDIUM)
+                                .child(i18n::starter_bookmark_label(&b.id, &b.name)),
+                        )
                         .child(div().text_size(px(11.0)).text_color(theme::text_muted()).child(b.query.clone())),
                 )
                 .child(
@@ -492,7 +775,7 @@ pub(crate) fn render_filter_manager_modal(
                         .gap(px(6.0))
                         .child(action_button(
                             format!("use-bm-{}", b.id),
-                            "Open",
+                            s.fm_open,
                             false,
                             cx.listener(move |this, _, _, cx| {
                                 this.apply_bookmark(&b_apply, cx);
@@ -501,7 +784,7 @@ pub(crate) fn render_filter_manager_modal(
                         ))
                         .child(action_button(
                             format!("del-bm-{}", b.id),
-                            "Delete",
+                            s.fm_delete,
                             false,
                             cx.listener(move |this, _, _, cx| {
                                 {
@@ -524,7 +807,7 @@ pub(crate) fn render_filter_manager_modal(
         .flex_col()
         .gap(px(14.0))
         .child(
-            section_card("Filters & Macros")
+            section_card(s.fm_sec_filters)
                 .child(filter_rows)
                 .child(
                     div()
@@ -535,7 +818,7 @@ pub(crate) fn render_filter_manager_modal(
                         .child(input_box(inputs.filter_name_input.clone(), 150.0))
                         .child(input_box(inputs.filter_macro_input.clone(), 90.0))
                         .child(input_box(inputs.filter_query_input.clone(), 240.0))
-                        .child(action_button("add-flt", "+ Add Filter", true, cx.listener(|this, _, _, cx| {
+                        .child(action_button("add-flt", s.fm_add_filter, true, cx.listener(|this, _, _, cx| {
                             let name = this.dialogs.filter_name_input.read(cx).committed_text().trim().to_owned();
                             let mac = this.dialogs.filter_macro_input.read(cx).committed_text().trim().to_owned();
                             let q = this.dialogs.filter_query_input.read(cx).committed_text().trim().to_owned();
@@ -567,7 +850,7 @@ pub(crate) fn render_filter_manager_modal(
                 ),
         )
         .child(
-            section_card("Bookmarks")
+            section_card(s.fm_sec_bookmarks)
                 .child(bm_rows)
                 .child(
                     div()
@@ -576,7 +859,7 @@ pub(crate) fn render_filter_manager_modal(
                         .items_center()
                         .gap(px(6.0))
                         .child(input_box(inputs.bookmark_name_input.clone(), 260.0))
-                        .child(action_button("add-bm", "+ Save Current Query", true, cx.listener(move |this, _, _, cx| {
+                        .child(action_button("add-bm", s.fm_save_bookmark, true, cx.listener(move |this, _, _, cx| {
                             let name = this.dialogs.bookmark_name_input.read(cx).committed_text().trim().to_owned();
                             if name.is_empty() {
                                 return;
@@ -604,7 +887,7 @@ pub(crate) fn render_filter_manager_modal(
     let entity = cx.entity().downgrade();
     modal_shell(
         "filters-modal",
-        "Filters & Bookmarks",
+        s.fm_title,
         700.0,
         move |_, cx| {
             let _ = entity.update(cx, |this, cx| {
@@ -614,7 +897,7 @@ pub(crate) fn render_filter_manager_modal(
         },
         body,
         Some(
-            action_button("flt-close", "Close", false, cx.listener(|this, _, _, cx| {
+            action_button("flt-close", s.fm_close, false, cx.listener(|this, _, _, cx| {
                 this.active_dialog = ActiveDialog::None;
                 cx.notify();
             }))
@@ -628,38 +911,45 @@ fn render_updates_section(
     settings: &Settings,
     cx: &mut gpui::Context<crate::windows::main_window::MainWindow>,
 ) -> gpui::Div {
+    let s = i18n::strings();
     let upd = state.update_status();
-    let version_text = format!("Version: {}", build_info::describe());
+    let version_text = i18n::fmt_version_line(&build_info::describe());
     let (status_line, install_label) = match &upd {
         UpdateStatus::Idle => (String::new(), None),
-        UpdateStatus::Checking => ("Checking GitHub Releases…".to_owned(), None),
-        UpdateStatus::UpToDate => ("You are running the latest release.".to_owned(), None),
+        UpdateStatus::Checking => (s.upd_checking.to_owned(), None),
+        UpdateStatus::UpToDate => (s.upd_latest.to_owned(), None),
         UpdateStatus::Available(info) => (
-            format!("New version available: v{}", info.version),
-            Some(format!("Download & Install v{}", info.version)),
+            i18n::fmt_update_available(&info.version),
+            Some(i18n::fmt_download_install(&info.version)),
         ),
-        UpdateStatus::Downloading { version, done, total } => {
+        UpdateStatus::Downloading {
+            version,
+            done,
+            total,
+        } => {
             let pct = total
                 .filter(|&t| t > 0)
-                .map_or_else(String::new, |t| format!(" ({:.0}%)", (*done as f64 / t as f64) * 100.0));
-            (format!("Downloading v{version}{pct}…"), None)
+                .map_or_else(String::new, |t| {
+                    format!(" ({:.0}%)", (*done as f64 / t as f64) * 100.0)
+                });
+            (i18n::fmt_downloading(version, &pct), None)
         }
-        UpdateStatus::Verifying(v) => (format!("Verifying SHA-256 for v{v}…"), None),
+        UpdateStatus::Verifying(v) => (i18n::fmt_verifying(v), None),
         UpdateStatus::ReadyToInstall(p) => (
-            format!("Installer ready: {p}"),
-            Some("Launch Installer".to_owned()),
+            i18n::fmt_installer_ready(p),
+            Some(s.btn_launch_installer.to_owned()),
         ),
         UpdateStatus::Error(err) => (err.clone(), None),
     };
 
-    section_card("Version & Updates")
+    section_card(s.sec_updates)
         .child(
             div()
                 .flex()
                 .items_center()
                 .justify_between()
                 .child(div().text_size(px(12.0)).text_color(theme::text_muted()).child(version_text))
-                .child(pill_toggle("opt-auto-upd", "Auto-check updates", settings.auto_check_updates, cx.listener(|this, _, _, cx| {
+                .child(pill_toggle("opt-auto-upd", s.toggle_auto_updates, settings.auto_check_updates, cx.listener(|this, _, _, cx| {
                     let mut next = this.state.settings.read().clone();
                     next.auto_check_updates = !next.auto_check_updates;
                     this.state.update_settings(next);
@@ -671,7 +961,7 @@ fn render_updates_section(
                 .flex()
                 .flex_wrap()
                 .gap(px(8.0))
-                .child(action_button("upd-check", "Check for Updates", false, cx.listener(|this, _, _, cx| {
+                .child(action_button("upd-check", s.btn_check_updates, false, cx.listener(|this, _, _, cx| {
                     this.state.check_for_updates(true);
                     cx.notify();
                 })))
@@ -681,7 +971,7 @@ fn render_updates_section(
                         cx.notify();
                     })))
                 })
-                .child(action_button("upd-releases", "GitHub Releases", false, |_, _, _| {
+                .child(action_button("upd-releases", s.btn_github_releases, false, |_, _, _| {
                     let _ = open_item(Path::new(build_info::RELEASES_URL));
                 })),
         )

@@ -34,7 +34,7 @@ fn handle_request(state: &AppState, req: IpcRequest) -> IpcResponse {
             IpcResponse::Ack
         }
         IpcRequest::Status => {
-            let status = state.index.status();
+            let status = state.index_status();
             IpcResponse::Status {
                 count: status.count,
                 scanning: status.scanning,
@@ -42,7 +42,6 @@ fn handle_request(state: &AppState, req: IpcRequest) -> IpcResponse {
             }
         }
         IpcRequest::Rebuild => {
-            state.index.rebuild();
             let _ = state.ui_tx.send(UiEvent::RebuildIndex);
             IpcResponse::Ack
         }
@@ -107,7 +106,7 @@ fn handle_search(
     let macros = state.filters.read().macro_map();
     let cancel = AtomicBool::new(false);
     let clock = AppState::clock_now();
-    let Some(res) = state.index.search_all(
+    let res = state.search_all(
         query,
         clock,
         mods,
@@ -116,20 +115,13 @@ fn handle_search(
         sort_spec,
         show_hidden,
         &cancel,
-    ) else {
-        return IpcResponse::SearchResults {
-            total: 0,
-            elapsed_us: started.elapsed().as_micros() as u64,
-            hits: Vec::new(),
-        };
-    };
+    );
     let total = res.len();
     let end = limit.map_or(total, |n| offset.saturating_add(n).min(total));
     let start = offset.min(end);
-    let snap = state.index.snapshot_index();
     let mut hits = Vec::with_capacity(end - start);
     for row in start..end {
-        if let Some(item) = res.resolve_row(snap.as_deref(), row) {
+        if let Some(item) = res.resolve_row(row) {
             hits.push(IpcHit {
                 path: item.path.to_string_lossy().into_owned(),
                 name: item.name,

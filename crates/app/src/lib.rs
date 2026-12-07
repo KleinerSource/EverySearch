@@ -2,6 +2,7 @@
 //! notification-area tray icon, dual global hotkeys, Classic Main Window, and Quick Launcher.
 
 mod build_info;
+mod i18n;
 mod ipc_server;
 mod settings;
 mod state;
@@ -78,6 +79,7 @@ pub fn run(initial_query: Option<String>) {
 
             let initial_settings = state.settings.read().clone();
             apply_mode(initial_settings.theme, false);
+            i18n::apply_language(initial_settings.language);
 
             let ipc_guard = ipc_server::start(&state);
 
@@ -181,12 +183,21 @@ fn handle_ui_event(
         UiEvent::IconReady
         | UiEvent::PreviewReady
         | UiEvent::DirSizesReady
-        | UiEvent::UpdateChanged => {
+        | UiEvent::UpdateChanged
+        | UiEvent::DrivesChanged => {
             if let Some(h) = main_handle {
                 let _ = h.update(cx, |_, _, cx| cx.notify());
             }
             if let Some(h) = launcher_handle {
                 let _ = h.update(cx, |_, _, cx| cx.notify());
+            }
+        }
+        UiEvent::LanguageChanged => {
+            if let Some(h) = main_handle {
+                let _ = h.update(cx, |_, _, cx| cx.notify());
+            }
+            if let Some(h) = launcher_handle {
+                let _ = h.update(cx, |win, _, cx| win.sync_language(cx));
             }
         }
         UiEvent::ShowMain | UiEvent::ToggleMain => {
@@ -207,8 +218,7 @@ fn handle_ui_event(
             *launcher_handle = open_launcher_window(cx, state);
         }
         UiEvent::RebuildIndex => {
-            state.index.rebuild();
-            state.clear_dir_size_cache();
+            state.rebuild_all();
             if let Some(h) = main_handle {
                 let _ = h.update(cx, |_, _, cx| cx.notify());
             }

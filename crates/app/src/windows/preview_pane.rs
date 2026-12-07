@@ -9,7 +9,8 @@ use everysearch_ui::components::action_button;
 use everysearch_ui::theme::{self, UiFont as _};
 use gpui::{AnyElement, FontWeight, IntoElement, Styled as _, div, img, prelude::*, px};
 
-use crate::state::PreviewData;
+use crate::i18n;
+use crate::state::{PreviewData, PreviewNote};
 use crate::windows::{format_attrs, format_modified, format_size};
 
 /// Renders the right-side collapsible preview pane for `selected` item and `preview` payload.
@@ -18,6 +19,7 @@ pub(crate) fn render_preview_pane(
     preview: &PreviewData,
     dir_size_override: Option<u64>,
 ) -> AnyElement {
+    let s = i18n::strings();
     let panel = div()
         .w(px(330.0))
         .h_full()
@@ -34,13 +36,13 @@ pub(crate) fn render_preview_pane(
             .justify_center()
             .text_color(theme::text_placeholder())
             .text_size(px(12.5))
-            .child("Select a file or folder to preview")
+            .child(s.preview_select_prompt)
             .into_any_element();
     };
 
     let path_str = item.path.to_string_lossy().into_owned();
     let display_size = if item.is_dir {
-        dir_size_override.map_or_else(|| "Folder".to_owned(), format_size)
+        dir_size_override.map_or_else(|| s.preview_folder.to_owned(), format_size)
     } else {
         format_size(item.size)
     };
@@ -85,15 +87,15 @@ pub(crate) fn render_preview_pane(
                         .gap(px(10.0))
                         .text_size(px(11.0))
                         .text_color(theme::text_muted())
-                        .child(format!("Size: {display_size}"))
-                        .child(format!("Attrs: {attrs_str}")),
+                        .child(format!("{}: {display_size}", s.preview_size_prefix))
+                        .child(format!("{}: {attrs_str}", s.preview_attrs_prefix)),
                 )
                 .when(!modified_str.is_empty(), |d| {
                     d.child(
                         div()
                             .text_size(px(11.0))
                             .text_color(theme::text_muted())
-                            .child(format!("Modified: {modified_str}")),
+                            .child(format!("{}: {modified_str}", s.preview_modified_prefix)),
                     )
                 })
                 .child(
@@ -102,16 +104,16 @@ pub(crate) fn render_preview_pane(
                         .flex()
                         .flex_wrap()
                         .gap(px(6.0))
-                        .child(action_button("pv-open", "Open", true, move |_, _, _| {
+                        .child(action_button("pv-open", s.preview_open, true, move |_, _, _| {
                             open_item(&path_open);
                         }))
-                        .child(action_button("pv-reveal", "Explorer", false, move |_, _, _| {
+                        .child(action_button("pv-reveal", s.preview_explorer, false, move |_, _, _| {
                             reveal_in_explorer(&path_reveal);
                         }))
-                        .child(action_button("pv-copy", "Copy Path", false, move |_, _, _| {
+                        .child(action_button("pv-copy", s.preview_copy_path, false, move |_, _, _| {
                             copy_text_to_clipboard(&path_copy);
                         }))
-                        .child(action_button("pv-props", "Props", false, move |_, _, _| {
+                        .child(action_button("pv-props", s.preview_props, false, move |_, _, _| {
                             show_properties(&path_props);
                         })),
                 ),
@@ -121,6 +123,7 @@ pub(crate) fn render_preview_pane(
 }
 
 fn render_preview_body(preview: &PreviewData) -> AnyElement {
+    let s = i18n::strings();
     match preview {
         PreviewData::None => div()
             .size_full()
@@ -129,7 +132,7 @@ fn render_preview_body(preview: &PreviewData) -> AnyElement {
             .justify_center()
             .text_size(px(12.0))
             .text_color(theme::text_placeholder())
-            .child("No preview")
+            .child(s.preview_none)
             .into_any_element(),
         PreviewData::Loading(p) => div()
             .size_full()
@@ -138,10 +141,9 @@ fn render_preview_body(preview: &PreviewData) -> AnyElement {
             .justify_center()
             .text_size(px(12.0))
             .text_color(theme::text_muted())
-            .child(format!(
-                "Loading {}...",
-                p.file_name()
-                    .map_or_else(String::new, |n| n.to_string_lossy().into_owned())
+            .child(i18n::fmt_loading_preview(
+                &p.file_name()
+                    .map_or_else(String::new, |n| n.to_string_lossy().into_owned()),
             ))
             .into_any_element(),
         PreviewData::Image {
@@ -173,48 +175,63 @@ fn render_preview_body(preview: &PreviewData) -> AnyElement {
             truncated,
             match_line,
             ..
-        } => {
-            let mut col = div()
-                .id("preview-text-scroll")
+        } => render_preview_text(lines, *truncated, *match_line, s.preview_truncated),
+        PreviewData::Metadata(note) => {
+            let text = match note {
+                PreviewNote::EmptyFolder => s.preview_empty_folder.to_owned(),
+                PreviewNote::CannotOpen => s.preview_cannot_open.to_owned(),
+                PreviewNote::EmptyFile => s.preview_empty_file.to_owned(),
+                PreviewNote::Binary(bytes) => i18n::fmt_binary_preview(*bytes),
+            };
+            div()
                 .size_full()
-                .overflow_y_scroll()
-                .flex()
-                .flex_col()
-                .gap(px(1.0))
-                .mono_font()
-                .text_size(px(11.0))
-                .text_color(theme::text());
-
-            for (ix, line) in lines.iter().enumerate() {
-                let is_match = *match_line == Some(ix);
-                col = col.child(
-                    div()
-                        .w_full()
-                        .px(px(4.0))
-                        .py(px(1.0))
-                        .when(is_match, |d| {
-                            d.bg(theme::match_bg()).text_color(theme::match_fg())
-                        })
-                        .child(format!("{:>3} │ {}", ix + 1, line)),
-                );
-            }
-            if *truncated {
-                col = col.child(
-                    div()
-                        .pt(px(6.0))
-                        .text_size(px(11.0))
-                        .text_color(theme::text_placeholder())
-                        .child("… preview truncated …"),
-                );
-            }
-            col.into_any_element()
+                .p(px(8.0))
+                .text_size(px(12.0))
+                .text_color(theme::text_muted())
+                .child(text)
+                .into_any_element()
         }
-        PreviewData::Metadata { note, .. } => div()
-            .size_full()
-            .p(px(8.0))
-            .text_size(px(12.0))
-            .text_color(theme::text_muted())
-            .child(note.clone())
-            .into_any_element(),
     }
+}
+
+fn render_preview_text(
+    lines: &[String],
+    truncated: bool,
+    match_line: Option<usize>,
+    truncated_label: &'static str,
+) -> AnyElement {
+    let mut col = div()
+        .id("preview-text-scroll")
+        .size_full()
+        .overflow_y_scroll()
+        .flex()
+        .flex_col()
+        .gap(px(1.0))
+        .mono_font()
+        .text_size(px(11.0))
+        .text_color(theme::text());
+
+    for (ix, line) in lines.iter().enumerate() {
+        let is_match = match_line == Some(ix);
+        col = col.child(
+            div()
+                .w_full()
+                .px(px(4.0))
+                .py(px(1.0))
+                .when(is_match, |d| {
+                    d.bg(theme::match_bg()).text_color(theme::match_fg())
+                })
+                .child(format!("{:>3} │ {}", ix + 1, line)),
+        );
+    }
+    if truncated {
+        col = col.child(
+            div()
+                .pt(px(6.0))
+                .text_size(px(11.0))
+                .text_color(theme::text_placeholder())
+                .child(truncated_label),
+        );
+    }
+    col.into_any_element()
 }

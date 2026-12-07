@@ -7,8 +7,8 @@ use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::time::Instant;
 
 use everysearch_engine::{
-    BookmarkDef, OrPrecedence, ParsedQuery, QueryModifiers, ResolvedItem, ResultSet, SortColumn,
-    SortOrder, SortSpec,
+    BookmarkDef, MultiResultSet, OrPrecedence, ParsedQuery, QueryModifiers, ResolvedItem,
+    SortColumn, SortOrder, SortSpec,
 };
 use everysearch_platform::windows::drag_drop::{copy_files_to_clipboard, copy_text_to_clipboard};
 use everysearch_platform::windows::menu::show_shell_context_menu;
@@ -24,8 +24,9 @@ use gpui::{
 };
 
 use crate::build_info;
+use crate::i18n::{self, Language};
 use crate::settings::ColumnWidths;
-use crate::state::{AppState, extract_content_needle};
+use crate::state::{AppState, UiEvent, extract_content_needle};
 use crate::update::UpdateStatus;
 use crate::windows::dialogs::{
     ActiveDialog, DialogInputs, render_filter_manager_modal, render_settings_modal,
@@ -101,7 +102,7 @@ pub(crate) struct MainWindow {
     focus_handle: FocusHandle,
     table_focus: FocusHandle,
     scroll: UniformListScrollHandle,
-    results: ResultSet,
+    results: MultiResultSet,
     parsed_query: Option<ParsedQuery>,
     last_elapsed_ms: f64,
     modifiers: QueryModifiers,
@@ -125,10 +126,7 @@ impl MainWindow {
     ) -> Self {
         let settings = state.settings.read().clone();
         let search_input = cx.new(|cx| {
-            let mut inp = TextInput::new(
-                "Search files & folders… (* ? | ! regex: ext: size: dm: content: py:)",
-                cx,
-            );
+            let mut inp = TextInput::new(i18n::strings().search_placeholder, cx);
             if let Some(q) = &initial_query {
                 inp.set_text(q.clone(), cx);
             }
@@ -161,7 +159,7 @@ impl MainWindow {
             focus_handle: cx.focus_handle(),
             table_focus: cx.focus_handle(),
             scroll: UniformListScrollHandle::new(),
-            results: ResultSet::default(),
+            results: MultiResultSet::default(),
             parsed_query: None,
             last_elapsed_ms: 0.0,
             modifiers: QueryModifiers::default(),
@@ -207,6 +205,18 @@ impl MainWindow {
         cx.notify();
     }
 
+    pub(crate) fn set_language(&mut self, lang: Language, cx: &mut Context<Self>) {
+        let mut next = self.state.settings.read().clone();
+        next.language = lang;
+        self.state.update_settings(next);
+        i18n::apply_language(lang);
+        self.search_input
+            .update(cx, |i, cx| i.set_placeholder(i18n::strings().search_placeholder, cx));
+        self.dialogs.refresh_placeholders(cx);
+        let _ = self.state.ui_tx.send(UiEvent::LanguageChanged);
+        cx.notify();
+    }
+
     pub(crate) fn refresh_search(&mut self, cx: &mut Context<Self>) {
         self.cancel_search.store(true, Ordering::Relaxed);
         let cancel = Arc::new(AtomicBool::new(false));
@@ -249,19 +259,16 @@ impl MainWindow {
                 .background_executor()
                 .spawn(async move {
                     let started = Instant::now();
-                    let res = state
-                        .index
-                        .search_all(
-                            &effective_query,
-                            clock,
-                            effective_mods,
-                            OrPrecedence::OrTighter,
-                            &macros,
-                            sort,
-                            show_hidden,
-                            &cancel,
-                        )
-                        .unwrap_or_default();
+                    let res = state.search_all(
+                        &effective_query,
+                        clock,
+                        effective_mods,
+                        OrPrecedence::OrTighter,
+                        &macros,
+                        sort,
+                        show_hidden,
+                        &cancel,
+                    );
                     let ms = started.elapsed().as_secs_f64() * 1000.0;
                     (res, ms)
                 })
@@ -282,8 +289,7 @@ impl MainWindow {
                         .or(Some(0));
                     win.selected_row = keep;
                     if let Some(r) = keep {
-                        let snap = win.state.index.snapshot_index();
-                        win.selected_item = win.results.resolve_row(snap.as_deref(), r);
+                        win.selected_item = win.results.resolve_row(r);
                         if win.state.settings.read().show_preview
                             && let Some(item) = &win.selected_item
                         {
@@ -317,10 +323,9 @@ impl MainWindow {
                 SortColumn::Name | SortColumn::Path | SortColumn::Extension => SortOrder::Asc,
             };
         }
-        let snap = self.state.index.snapshot_index();
-        self.results = self.results.resort(snap.as_deref(), self.sort);
+        self.results = self.results.resort(self.sort);
         if let Some(row) = self.selected_row {
-            self.selected_item = self.results.resolve_row(snap.as_deref(), row);
+            self.selected_item = self.results.resolve_row(row);
         }
         cx.notify();
     }
@@ -330,10 +335,7 @@ impl MainWindow {
             return;
         }
         let clamped = row.min(self.results.len() - 1);
-        let item = item.or_else(|| {
-            let snap = self.state.index.snapshot_index();
-            self.results.resolve_row(snap.as_deref(), clamped)
-        });
+        let item = item.or_else(|| self.results.resolve_row(clamped));
         self.selected_row = Some(clamped);
         self.selected_item.clone_from(&item);
         self.scroll.scroll_to_item(clamped, ScrollStrategy::Nearest);
@@ -452,8 +454,7 @@ impl MainWindow {
     }
 
     fn on_rebuild(&mut self, _: &RebuildNow, _: &mut Window, cx: &mut Context<Self>) {
-        self.state.index.rebuild();
-        self.state.clear_dir_size_cache();
+        self.state.rebuild_all();
         cx.notify();
     }
 }
@@ -506,11 +507,12 @@ impl Render for MainWindow {
         reason = "main window layout reads best cleanly in one top-to-bottom render method"
     )]
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        let s = i18n::strings();
         let settings = self.state.settings.read().clone();
         let widths: ColumnWidths = settings.columns.clone();
         let filters = self.state.filters.read().filters.clone();
         let bookmarks = self.state.bookmarks.read().bookmarks.clone();
-        let status = self.state.index.status();
+        let status = self.state.index_status();
         let total_matches = self.results.len();
         let table_focused = self.table_focus.is_focused(window);
         let selected_dir_size = self
@@ -530,7 +532,7 @@ impl Render for MainWindow {
                 let active = self.active_filter_id == f.id;
                 bar.child(pill_toggle(
                     format!("flt-pill-{}", f.id),
-                    f.name.clone(),
+                    i18n::builtin_filter_label(&f.id, &f.name),
                     active,
                     cx.listener(move |this, _, _, cx| {
                         this.active_filter_id.clone_from(&fid);
@@ -546,7 +548,7 @@ impl Render for MainWindow {
                 let bm = b.clone();
                 bar.child(pill_toggle(
                     format!("bm-pill-{}", b.id),
-                    format!("★ {}", b.name),
+                    format!("★ {}", i18n::starter_bookmark_label(&b.id, &b.name)),
                     false,
                     cx.listener(move |this, _, _, cx| {
                         this.apply_bookmark(&bm, cx);
@@ -566,7 +568,6 @@ impl Render for MainWindow {
             "main-result-list",
             total_matches,
             cx.processor(move |this, range: Range<usize>, _, cx| {
-                let snap = state_for_rows.index.snapshot_index();
                 let cb = RowCallbacks {
                     click: handle_row_click,
                     double_click: handle_row_double_click,
@@ -576,7 +577,6 @@ impl Render for MainWindow {
                 render_rows(
                     &state_for_rows,
                     &results_clone,
-                    snap.as_deref(),
                     parsed_clone.as_ref(),
                     &widths_for_rows,
                     selected_row,
@@ -592,15 +592,24 @@ impl Render for MainWindow {
         .flex_1();
 
         let (live_label, live_color) = if let Some(n) = status.scanning {
-            (format!("Scanning ({n} items)…"), theme::warning())
+            (i18n::fmt_scanning(n), theme::warning())
         } else if status.live {
-            ("USN Journal Live".to_owned(), theme::success())
+            (s.usn_live.to_owned(), theme::success())
         } else {
-            ("Folder Watch".to_owned(), theme::text_muted())
+            (s.folder_watch.to_owned(), theme::text_muted())
         };
         let indexed_str = status
             .count
-            .map_or_else(|| "Building index…".to_owned(), |c| format!("{c} indexed"));
+            .map_or_else(|| s.building_index.to_owned(), i18n::fmt_indexed);
+        let net_badge = (status.network_total > 0).then(|| {
+            let txt = i18n::fmt_network_status(status.network_online, status.network_offline);
+            let col = if status.network_offline == 0 {
+                theme::success()
+            } else {
+                theme::warning()
+            };
+            (txt, col)
+        });
 
         let preview_panel = if settings.show_preview {
             let preview_data = self.state.current_preview();
@@ -706,7 +715,7 @@ impl Render for MainWindow {
                         this.modifiers.pinyin = !this.modifiers.pinyin;
                         this.refresh_search(cx);
                     })))
-                    .child(pill_toggle("btn-preview", "Preview", settings.show_preview, cx.listener(|this, _, _, cx| {
+                    .child(pill_toggle("btn-preview", s.btn_preview, settings.show_preview, cx.listener(|this, _, _, cx| {
                         let mut next = this.state.settings.read().clone();
                         next.show_preview = !next.show_preview;
                         let enabled = next.show_preview;
@@ -717,11 +726,11 @@ impl Render for MainWindow {
                         }
                         cx.notify();
                     })))
-                    .child(action_button("btn-filters", "Filters", false, cx.listener(|this, _, _, cx| {
+                    .child(action_button("btn-filters", s.btn_filters, false, cx.listener(|this, _, _, cx| {
                         this.active_dialog = ActiveDialog::FilterManager;
                         cx.notify();
                     })))
-                    .child(action_button("btn-settings", "Settings", false, cx.listener(|this, _, _, cx| {
+                    .child(action_button("btn-settings", s.btn_settings, false, cx.listener(|this, _, _, cx| {
                         this.active_dialog = ActiveDialog::Settings;
                         cx.notify();
                     }))),
@@ -769,7 +778,7 @@ impl Render for MainWindow {
                                         .justify_center()
                                         .text_size(px(13.0))
                                         .text_color(theme::text_placeholder())
-                                        .child("No matching files"),
+                                        .child(s.empty_results),
                                 )
                             })
                             .when(total_matches > 0, |d| d.child(list)),
@@ -794,7 +803,7 @@ impl Render for MainWindow {
                             .flex()
                             .items_center()
                             .gap(px(12.0))
-                            .child(format!("{total_matches} objects ({indexed_str})"))
+                            .child(i18n::fmt_objects_summary(total_matches, &indexed_str))
                             .child(format!("{:.1} ms", self.last_elapsed_ms))
                             .when_some(self.selected_item.as_ref(), |d, it| {
                                 let p = it.path.clone();
@@ -827,6 +836,18 @@ impl Render for MainWindow {
                                     }))
                                     .child(ver_label),
                             )
+                            .when_some(net_badge, |d, (txt, col)| {
+                                d.child(
+                                    div()
+                                        .id("status-net-pill")
+                                        .cursor(gpui::CursorStyle::PointingHand)
+                                        .on_click(cx.listener(|this, _, _, cx| {
+                                            this.active_dialog = ActiveDialog::Settings;
+                                            cx.notify();
+                                        }))
+                                        .child(status_pill(txt, col)),
+                                )
+                            })
                             .child(status_pill(live_label, live_color)),
                     ),
             )

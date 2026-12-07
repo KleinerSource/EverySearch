@@ -19,7 +19,7 @@ use windows::Win32::UI::WindowsAndMessaging::{
 };
 use windows::core::{PCWSTR, w};
 
-use crate::tray::TrayCommand;
+use crate::tray::{TrayCommand, TrayLabels};
 
 const WM_TRAY: u32 = WM_APP + 1;
 const ICON_ID: u32 = 1;
@@ -30,8 +30,22 @@ const MENU_SETTINGS: usize = 4;
 const MENU_QUIT: usize = 5;
 
 static COMMANDS: OnceLock<flume::Sender<TrayCommand>> = OnceLock::new();
+static LABELS: OnceLock<parking_lot::RwLock<TrayLabels>> = OnceLock::new();
 static WINDOW: AtomicIsize = AtomicIsize::new(0);
 static TASKBAR_CREATED: AtomicU32 = AtomicU32::new(0);
+
+/// Updates the localized strings shown in the tray icon context menu.
+pub fn set_labels(labels: TrayLabels) {
+    let lock = LABELS.get_or_init(|| parking_lot::RwLock::new(TrayLabels::default()));
+    *lock.write() = labels;
+}
+
+fn current_labels() -> TrayLabels {
+    LABELS
+        .get_or_init(|| parking_lot::RwLock::new(TrayLabels::default()))
+        .read()
+        .clone()
+}
 
 /// Initializes the tray command channel once on the UI thread.
 pub fn install() -> Option<flume::Receiver<TrayCommand>> {
@@ -191,15 +205,16 @@ fn show_menu(hwnd: HWND) {
         // SAFETY: menu is valid and w is NUL-terminated.
         let _ = unsafe { AppendMenuW(menu, MF_STRING, id, PCWSTR(w.as_ptr())) };
     };
-    add(MENU_OPEN_MAIN, "Open EverySearch");
-    add(MENU_OPEN_LAUNCHER, "Quick Launcher");
+    let labels = current_labels();
+    add(MENU_OPEN_MAIN, &labels.open_main);
+    add(MENU_OPEN_LAUNCHER, &labels.open_launcher);
     // SAFETY: appends separator to valid menu.
     let _ = unsafe { AppendMenuW(menu, MF_SEPARATOR, 0, PCWSTR::null()) };
-    add(MENU_REBUILD, "Rebuild Index");
-    add(MENU_SETTINGS, "Settings...");
+    add(MENU_REBUILD, &labels.rebuild_index);
+    add(MENU_SETTINGS, &labels.settings);
     // SAFETY: appends separator to valid menu.
     let _ = unsafe { AppendMenuW(menu, MF_SEPARATOR, 0, PCWSTR::null()) };
-    add(MENU_QUIT, "Quit");
+    add(MENU_QUIT, &labels.quit);
 
     let mut pt = POINT::default();
     // SAFETY: valid out pointer.

@@ -2,6 +2,12 @@
 
 All notable changes to EverySearch are documented in this file.
 
+## [0.2.0] - 2026-12-07
+
+### Added
+- **Simplified Chinese (`zh-CN`) Localization**: Auto-detects Windows user UI language (`GetUserDefaultUILanguage` / `LCIDToLocaleName`), adds live zero-restart language switching (`System` / `English` / `简体中文`) in Settings across the Main Window, Quick Launcher, Result Table headers, Preview Pane, Filter & Bookmark Manager, Tray menu, and adds native Simplified Chinese Setup wizard support (`installer/ChineseSimplified.isl`).
+- **Network Drive & UNC Share Recognition & Indexing**: Non-blocking discovery of mapped Windows network drives (`DRIVE_REMOTE` + `WNetGetConnectionW`) and active UNC connections (`WNetOpenEnumW`), manual UNC share configuration (`\\server\share`), isolated per-share `IndexService` instances with incremental refresh & offline cache fallback, live 15s drive-mask monitoring, hot-reloadable volume/exclusion settings, and unified `MultiResultSet` merging across Main Window, Quick Launcher, and `es.exe` IPC.
+
 ## [0.1.0] - 2026-12-07
 
 ### Added

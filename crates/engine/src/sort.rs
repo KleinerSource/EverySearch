@@ -236,6 +236,305 @@ pub(crate) fn ext_of_name(name: &str) -> &str {
     }
 }
 
+fn packed_is_dir(index: Option<&Index>, overlay_hits: &[OverlayHit], packed: u32) -> bool {
+    if packed & OVERLAY_BIT != 0 {
+        overlay_hits
+            .get((packed & !OVERLAY_BIT) as usize)
+            .is_some_and(|h| h.is_dir)
+    } else if let Some(idx) = index {
+        idx.is_dir_of(packed as usize)
+    } else {
+        false
+    }
+}
+
+fn packed_name<'a>(
+    index: Option<&'a Index>,
+    overlay_hits: &'a [OverlayHit],
+    packed: u32,
+) -> &'a str {
+    if packed & OVERLAY_BIT != 0 {
+        overlay_hits
+            .get((packed & !OVERLAY_BIT) as usize)
+            .map_or("", |h| h.name.as_str())
+    } else if let Some(idx) = index {
+        idx.name_of(packed as usize)
+    } else {
+        ""
+    }
+}
+
+fn packed_size(index: Option<&Index>, overlay_hits: &[OverlayHit], packed: u32) -> u64 {
+    if packed & OVERLAY_BIT != 0 {
+        overlay_hits
+            .get((packed & !OVERLAY_BIT) as usize)
+            .map_or(0, |h| h.size)
+    } else if let Some(idx) = index {
+        idx.size(packed as usize)
+    } else {
+        0
+    }
+}
+
+fn packed_mtime(index: Option<&Index>, overlay_hits: &[OverlayHit], packed: u32) -> u32 {
+    if packed & OVERLAY_BIT != 0 {
+        overlay_hits
+            .get((packed & !OVERLAY_BIT) as usize)
+            .map_or(0, |h| h.modified)
+    } else if let Some(idx) = index {
+        idx.mtime_of(packed as usize)
+    } else {
+        0
+    }
+}
+
+fn build_parent_cache(index: Option<&Index>, ids: &[u32]) -> HashMap<u32, String> {
+    let mut parent_cache: HashMap<u32, String> = HashMap::new();
+    if let Some(idx) = index {
+        for &packed in ids {
+            if packed & OVERLAY_BIT == 0 {
+                let p = idx.parent_of(packed as usize);
+                if p != NO_PARENT && !parent_cache.contains_key(&p) {
+                    let s = idx.path_of(p).to_string_lossy().to_lowercase();
+                    parent_cache.insert(p, s);
+                }
+            }
+        }
+    }
+    parent_cache
+}
+
+fn packed_parent<'a>(
+    index: Option<&'a Index>,
+    overlay_hits: &'a [OverlayHit],
+    parent_cache: &'a HashMap<u32, String>,
+    packed: u32,
+) -> &'a str {
+    if packed & OVERLAY_BIT != 0 {
+        overlay_hits
+            .get((packed & !OVERLAY_BIT) as usize)
+            .map_or("", |h| h.parent.as_str())
+    } else if let Some(idx) = index {
+        let p = idx.parent_of(packed as usize);
+        if p == NO_PARENT {
+            ""
+        } else {
+            parent_cache.get(&p).map_or("", String::as_str)
+        }
+    } else {
+        ""
+    }
+}
+
+/// Multi-source query result merging a local [`Index`] and isolated network drive [`Index`]
+/// sources cleanly behind a single virtualized row namespace.
+#[derive(Clone, Debug, Default)]
+pub struct MultiResultSet {
+    sources: Arc<[(Option<Arc<Index>>, ResultSet)]>,
+    merged: Option<Arc<[u64]>>,
+    /// Total matched files across all sources.
+    pub file_count: usize,
+    /// Total matched folders across all sources.
+    pub dir_count: usize,
+    /// Aggregate query and merge duration.
+    pub elapsed: Duration,
+    /// True if any source query was cancelled early.
+    pub cancelled: bool,
+}
+
+impl MultiResultSet {
+    /// Merges already-sorted `(snapshot, ResultSet)` pairs into a single unified result set.
+    pub fn from_sources(sources: Vec<(Option<Arc<Index>>, ResultSet)>, sort: SortSpec) -> Self {
+        let t0 = std::time::Instant::now();
+        let mut non_empty = Vec::new();
+        let mut file_count = 0usize;
+        let mut dir_count = 0usize;
+        let mut query_elapsed = Duration::ZERO;
+        let mut cancelled = false;
+
+        for (idx, rs) in sources {
+            file_count += rs.file_count;
+            dir_count += rs.dir_count;
+            query_elapsed = query_elapsed.max(rs.elapsed);
+            cancelled |= rs.cancelled;
+            if !rs.is_empty() {
+                non_empty.push((idx, rs));
+            }
+        }
+
+        if non_empty.len() <= 1 {
+            return Self {
+                sources: Arc::from(non_empty),
+                merged: None,
+                file_count,
+                dir_count,
+                elapsed: query_elapsed + t0.elapsed(),
+                cancelled,
+            };
+        }
+
+        let total: usize = non_empty.iter().map(|(_, rs)| rs.len()).sum();
+        let parent_caches: Vec<HashMap<u32, String>> = if sort.column == SortColumn::Path {
+            non_empty
+                .iter()
+                .map(|(idx, rs)| build_parent_cache(idx.as_deref(), &rs.items))
+                .collect()
+        } else {
+            Vec::new()
+        };
+
+        let mut heads = vec![0usize; non_empty.len()];
+        let mut merged = Vec::with_capacity(total);
+
+        loop {
+            let mut best: Option<usize> = None;
+            for (src_i, (_, rs)) in non_empty.iter().enumerate() {
+                let row = heads[src_i];
+                if row >= rs.items.len() {
+                    continue;
+                }
+                match best {
+                    None => best = Some(src_i),
+                    Some(prev_i) => {
+                        let a_row = heads[prev_i];
+                        let ord = cmp_source_entries(
+                            &non_empty[prev_i],
+                            parent_caches.get(prev_i),
+                            non_empty[prev_i].1.items[a_row],
+                            &non_empty[src_i],
+                            parent_caches.get(src_i),
+                            rs.items[row],
+                            sort,
+                        );
+                        if ord == Ordering::Greater {
+                            best = Some(src_i);
+                        }
+                    }
+                }
+            }
+            let Some(winner) = best else {
+                break;
+            };
+            let row = heads[winner];
+            heads[winner] += 1;
+            let packed_ref = ((winner as u64) << 32) | u64::from(row as u32);
+            merged.push(packed_ref);
+        }
+
+        Self {
+            sources: Arc::from(non_empty),
+            merged: Some(Arc::from(merged)),
+            file_count,
+            dir_count,
+            elapsed: query_elapsed + t0.elapsed(),
+            cancelled,
+        }
+    }
+
+    /// Total matched items across all sources.
+    pub fn len(&self) -> usize {
+        match &self.merged {
+            Some(m) => m.len(),
+            None => self.sources.first().map_or(0, |(_, rs)| rs.len()),
+        }
+    }
+
+    /// True if zero matches across all sources.
+    pub fn is_empty(&self) -> bool {
+        self.len() == 0
+    }
+
+    /// Materializes row `row` on demand from its backing source index.
+    pub fn resolve_row(&self, row: usize) -> Option<ResolvedItem> {
+        match &self.merged {
+            None => {
+                let (idx, rs) = self.sources.first()?;
+                rs.resolve_row(idx.as_deref(), row)
+            }
+            Some(m) => {
+                let packed = *m.get(row)?;
+                let src_i = (packed >> 32) as usize;
+                let src_row = (packed & 0xFFFF_FFFF) as usize;
+                let (idx, rs) = self.sources.get(src_i)?;
+                rs.resolve_row(idx.as_deref(), src_row)
+            }
+        }
+    }
+
+    /// Re-sorts all sources and re-merges without re-scanning indexes.
+    #[must_use]
+    pub fn resort(&self, sort: SortSpec) -> Self {
+        let resorted: Vec<(Option<Arc<Index>>, ResultSet)> = self
+            .sources
+            .iter()
+            .map(|(idx, rs)| (idx.clone(), rs.resort(idx.as_deref(), sort)))
+            .collect();
+        Self::from_sources(resorted, sort)
+    }
+}
+
+fn cmp_source_entries(
+    a_src: &(Option<Arc<Index>>, ResultSet),
+    a_parents: Option<&HashMap<u32, String>>,
+    a: u32,
+    b_src: &(Option<Arc<Index>>, ResultSet),
+    b_parents: Option<&HashMap<u32, String>>,
+    b: u32,
+    sort: SortSpec,
+) -> Ordering {
+    let a_idx = a_src.0.as_deref();
+    let a_ov = &a_src.1.overlay_hits;
+    let b_idx = b_src.0.as_deref();
+    let b_ov = &b_src.1.overlay_hits;
+
+    if sort.dirs_first {
+        let dir_ord = packed_is_dir(b_idx, b_ov, b).cmp(&packed_is_dir(a_idx, a_ov, a));
+        if dir_ord != Ordering::Equal {
+            return dir_ord;
+        }
+    }
+
+    let apply_order = |ord: Ordering| -> Ordering {
+        match sort.order {
+            SortOrder::Asc => ord,
+            SortOrder::Desc => ord.reverse(),
+        }
+    };
+
+    let name_a = packed_name(a_idx, a_ov, a);
+    let name_b = packed_name(b_idx, b_ov, b);
+
+    match sort.column {
+        SortColumn::Name | SortColumn::Relevance => apply_order(cmp_name_fast(name_a, name_b)),
+        SortColumn::Extension => {
+            let ea = if packed_is_dir(a_idx, a_ov, a) {
+                ""
+            } else {
+                ext_of_name(name_a)
+            };
+            let eb = if packed_is_dir(b_idx, b_ov, b) {
+                ""
+            } else {
+                ext_of_name(name_b)
+            };
+            apply_order(cmp_name_fast(ea, eb).then_with(|| cmp_name_fast(name_a, name_b)))
+        }
+        SortColumn::Size => apply_order(
+            packed_size(a_idx, a_ov, a).cmp(&packed_size(b_idx, b_ov, b)),
+        )
+        .then_with(|| cmp_name_fast(name_a, name_b)),
+        SortColumn::DateModified => apply_order(
+            packed_mtime(a_idx, a_ov, a).cmp(&packed_mtime(b_idx, b_ov, b)),
+        )
+        .then_with(|| cmp_name_fast(name_a, name_b)),
+        SortColumn::Path => {
+            let pa = a_parents.map_or("", |c| packed_parent(a_idx, a_ov, c, a));
+            let pb = b_parents.map_or("", |c| packed_parent(b_idx, b_ov, c, b));
+            apply_order(cmp_name_fast(pa, pb).then_with(|| cmp_name_fast(name_a, name_b)))
+        }
+    }
+}
+
 /// Fast ASCII case-insensitive comparison with exact UTF-8 tie-breaker (zero allocations).
 pub(crate) fn cmp_name_fast(a: &str, b: &str) -> Ordering {
     if a.is_ascii() && b.is_ascii() {
@@ -435,5 +734,88 @@ pub(crate) fn make_overlay_hit(path: &Path, is_dir: bool, size: u64, modified: u
         modified,
         attrs,
         cloud,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::collections::HashMap;
+    use std::sync::Arc;
+    use std::sync::atomic::AtomicBool;
+
+    use super::{MultiResultSet, SortColumn, SortOrder, SortSpec};
+    use crate::fs::RealFs;
+    use crate::index::{AllSearchOpts, BuildProgress, Index};
+    use crate::query::{OrPrecedence, ParsedQuery, QueryModifiers};
+    use crate::index_query::Clock;
+
+    fn build_temp_index(files: &[(&str, usize)]) -> (tempfile::TempDir, Arc<Index>) {
+        let dir = tempfile::tempdir().unwrap();
+        for (name, bytes) in files {
+            std::fs::write(dir.path().join(name), vec![b'x'; *bytes]).unwrap();
+        }
+        let progress = BuildProgress::default();
+        let cancel = AtomicBool::new(false);
+        let idx = Index::build(
+            &RealFs,
+            &[dir.path().to_path_buf()],
+            1,
+            &cancel,
+            &progress,
+            &|| {},
+            false,
+        );
+        (dir, Arc::new(idx))
+    }
+
+    #[test]
+    fn multi_result_set_merges_and_resorts_across_sources() {
+        let (_d1, i1) = build_temp_index(&[("alpha.rs", 10), ("gamma.txt", 300)]);
+        let (_d2, i2) = build_temp_index(&[("beta.md", 2000), ("delta.rs", 50)]);
+        let clock = Clock {
+            now: 1_700_000_000,
+            utc_offset: 0,
+        };
+        let parsed = ParsedQuery::parse(
+            "file:",
+            clock,
+            QueryModifiers::default(),
+            OrPrecedence::OrTighter,
+            &HashMap::new(),
+        );
+        let sort_name = SortSpec {
+            column: SortColumn::Name,
+            order: SortOrder::Asc,
+            dirs_first: true,
+        };
+        let opts = AllSearchOpts {
+            show_hidden: false,
+            threads: 1,
+            sort: sort_name,
+            within: None,
+            overlay: None,
+            cancel: None,
+        };
+        let r1 = i1.search_all(&parsed, &opts);
+        let r2 = i2.search_all(&parsed, &opts);
+        let merged = MultiResultSet::from_sources(
+            vec![(Some(Arc::clone(&i1)), r1), (Some(Arc::clone(&i2)), r2)],
+            sort_name,
+        );
+        assert_eq!(merged.len(), 4);
+        let names: Vec<String> = (0..merged.len())
+            .map(|row| merged.resolve_row(row).unwrap().name)
+            .collect();
+        assert_eq!(names, vec!["alpha.rs", "beta.md", "delta.rs", "gamma.txt"]);
+
+        let by_size_desc = merged.resort(SortSpec {
+            column: SortColumn::Size,
+            order: SortOrder::Desc,
+            dirs_first: true,
+        });
+        let sized: Vec<String> = (0..by_size_desc.len())
+            .map(|row| by_size_desc.resolve_row(row).unwrap().name)
+            .collect();
+        assert_eq!(sized, vec!["beta.md", "gamma.txt", "delta.rs", "alpha.rs"]);
     }
 }
