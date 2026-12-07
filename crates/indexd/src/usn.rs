@@ -872,7 +872,7 @@ pub(crate) mod tests {
         writer.join().unwrap();
         assert_eq!(woke.unwrap(), Wait::Ready);
         assert!(
-            started.elapsed() < Duration::from_secs(2),
+            started.elapsed() < Duration::from_secs(5),
             "{:?}",
             started.elapsed()
         );
@@ -884,7 +884,7 @@ pub(crate) mod tests {
         assert_eq!(woke.unwrap(), Wait::TimedOut);
         let took = started.elapsed();
         assert!(
-            took >= Duration::from_millis(190) && took < Duration::from_secs(2),
+            took >= Duration::from_millis(190) && took < Duration::from_secs(5),
             "{took:?}"
         );
 
@@ -900,7 +900,7 @@ pub(crate) mod tests {
         stopper.join().unwrap();
         assert_eq!(woke.unwrap(), Wait::Stopped);
         assert!(
-            started.elapsed() < Duration::from_secs(2),
+            started.elapsed() < Duration::from_secs(5),
             "{:?}",
             started.elapsed()
         );

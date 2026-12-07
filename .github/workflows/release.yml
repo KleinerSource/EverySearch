@@ -105,21 +105,21 @@ jobs:
           $ErrorActionPreference = 'Stop'
           $ver = $env:EVERYSEARCH_VERSION
           $tag = $env:RELEASE_TAG
-          $args = @('release', 'create', $tag, '--title', "EverySearch v$ver")
+          $ghArgs = @('release', 'create', $tag, '--title', "EverySearch v$ver")
           if ($env:EVERYSEARCH_CHANNEL -ne 'stable') {
-            $args += '--prerelease'
+            $ghArgs += '--prerelease'
           }
           if ('${{ steps.notes.outputs.has_notes }}' -eq 'true') {
-            $args += @('--notes-file', '${{ steps.notes.outputs.notes_file }}')
+            $ghArgs += @('--notes-file', '${{ steps.notes.outputs.notes_file }}')
           } else {
-            $args += '--generate-notes'
+            $ghArgs += '--generate-notes'
           }
           $assets = Get-ChildItem 'dist' -File | Where-Object {
             $_.Name -like '*.exe' -or $_.Name -like '*.zip' -or $_.Name -like '*.sha256' -or $_.Name -eq 'SHA256SUMS.txt'
           } | ForEach-Object { $_.FullName }
           if (-not $assets) { throw "No release assets found in dist/" }
-          $args += $assets
-          & gh @args
+          $ghArgs += $assets
+          & gh @ghArgs
           if ($LASTEXITCODE -ne 0) {
             throw "gh release create failed with exit code $LASTEXITCODE"
           }
