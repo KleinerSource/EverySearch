@@ -6,13 +6,14 @@ use std::sync::atomic::AtomicBool;
 use std::time::{Instant, SystemTime, UNIX_EPOCH};
 
 use everysearch_engine::{IndexHit, NameMatch};
+use everysearch_platform::windows::drag_drop::drag_files_out;
 use everysearch_platform::windows::shell::{open_item, reveal_in_explorer};
 use everysearch_ui::text_input::{InputEvent, TextInput};
 use everysearch_ui::theme::{self, LAUNCHER_ROW_H, UiFont as _};
 use gpui::{
-    App, Context, Entity, FocusHandle, Focusable, KeyBinding, MouseButton, Render,
-    ScrollStrategy, Styled as _, Subscription, UniformListScrollHandle, Window, actions, div, img,
-    prelude::*, px, uniform_list,
+    App, Context, Entity, FocusHandle, Focusable, KeyBinding, MouseButton, MouseMoveEvent, Pixels,
+    Point, Render, ScrollStrategy, Styled as _, Subscription, UniformListScrollHandle, Window,
+    actions, div, img, prelude::*, px, uniform_list,
 };
 
 use crate::i18n;
@@ -26,6 +27,8 @@ actions!(
         MoveUp,
         /// Moves selection down one item.
         MoveDown,
+        /// Opens the selected item and closes the Quick Launcher.
+        OpenSelected,
         /// Reveals selected item in File Explorer.
         RevealSelected,
         /// Hands query off to the Classic Main Window.
@@ -41,6 +44,7 @@ pub(crate) fn bind_keys(cx: &mut App) {
     cx.bind_keys([
         KeyBinding::new("up", MoveUp, ctx),
         KeyBinding::new("down", MoveDown, ctx),
+        KeyBinding::new("enter", OpenSelected, ctx),
         KeyBinding::new("ctrl-enter", RevealSelected, ctx),
         KeyBinding::new("tab", HandOffToMain, ctx),
         KeyBinding::new("shift-enter", HandOffToMain, ctx),
@@ -65,6 +69,8 @@ pub(crate) struct QuickLauncher {
     focus_handle: FocusHandle,
     scroll: UniformListScrollHandle,
     opened_at: Instant,
+    drag_candidate: Option<(Point<Pixels>, LauncherItem)>,
+    dragging: bool,
     _subs: Vec<Subscription>,
 }
 
@@ -84,13 +90,15 @@ impl QuickLauncher {
             InputEvent::Confirm => this.open_selected(false, cx),
             InputEvent::Cancel => {
                 this.hits.clear();
-                let _ = this.state.ui_tx.send(UiEvent::ToggleLauncher);
+                let _ = this.state.ui_tx.send(UiEvent::CloseLauncher);
             }
         });
         let sub_blur = cx.observe_window_activation(window, |this, win, _| {
-            if this.opened_at.elapsed() >= std::time::Duration::from_millis(150)
+            if !this.dragging
+                && this.opened_at.elapsed() >= std::time::Duration::from_millis(150)
                 && !win.is_window_active()
             {
+                let _ = this.state.ui_tx.send(UiEvent::CloseLauncher);
                 win.remove_window();
             }
         });
@@ -102,6 +110,8 @@ impl QuickLauncher {
             focus_handle,
             scroll: UniformListScrollHandle::new(),
             opened_at: Instant::now(),
+            drag_candidate: None,
+            dragging: false,
             _subs: vec![sub_input, sub_blur],
         };
         me.run_query(cx);
@@ -205,6 +215,11 @@ impl QuickLauncher {
         }
     }
 
+    fn on_open_selected(&mut self, _: &OpenSelected, window: &mut Window, cx: &mut Context<Self>) {
+        self.open_selected(false, cx);
+        window.remove_window();
+    }
+
     fn reveal_selected(&mut self, _: &RevealSelected, window: &mut Window, cx: &mut Context<Self>) {
         self.open_selected(true, cx);
         window.remove_window();
@@ -213,6 +228,7 @@ impl QuickLauncher {
     fn handoff(&mut self, _: &HandOffToMain, window: &mut Window, cx: &mut Context<Self>) {
         let q = self.input.read(cx).committed_text();
         let _ = self.state.ui_tx.send(UiEvent::ShowMainWithQuery(q));
+        let _ = self.state.ui_tx.send(UiEvent::CloseLauncher);
         window.remove_window();
     }
 
@@ -226,8 +242,33 @@ impl QuickLauncher {
             open_item(&hit.path);
         }
         self.state.record_open(&hit.path, hit.is_dir);
-        let _ = self.state.ui_tx.send(UiEvent::ToggleLauncher);
+        let _ = self.state.ui_tx.send(UiEvent::CloseLauncher);
         cx.notify();
+    }
+
+    fn on_mouse_move(&mut self, ev: &MouseMoveEvent, window: &mut Window, _: &mut Context<Self>) {
+        if ev.pressed_button != Some(MouseButton::Left) {
+            self.drag_candidate = None;
+            return;
+        }
+        let Some((origin, _)) = &self.drag_candidate else {
+            return;
+        };
+        if (ev.position.x - origin.x).abs() >= px(6.0)
+            || (ev.position.y - origin.y).abs() >= px(6.0)
+        {
+            let Some((_, item)) = self.drag_candidate.take() else {
+                return;
+            };
+            self.dragging = true;
+            let dropped = drag_files_out(std::slice::from_ref(&item.path));
+            self.dragging = false;
+            if dropped {
+                self.state.record_open(&item.path, item.is_dir);
+                let _ = self.state.ui_tx.send(UiEvent::CloseLauncher);
+                window.remove_window();
+            }
+        }
     }
 }
 
@@ -332,15 +373,10 @@ impl Render for QuickLauncher {
                             .hover(|s| s.bg(theme::row_hover()))
                             .on_mouse_down(
                                 MouseButton::Left,
-                                cx.listener(move |this, ev: &gpui::MouseDownEvent, win, cx| {
+                                cx.listener(move |this, ev: &gpui::MouseDownEvent, _, cx| {
                                     this.selected = ix;
-                                    if ev.click_count >= 2 {
-                                        open_item(&hit_open.path);
-                                        this.state.record_open(&hit_open.path, hit_open.is_dir);
-                                        win.remove_window();
-                                    } else {
-                                        cx.notify();
-                                    }
+                                    this.drag_candidate = Some((ev.position, hit_open.clone()));
+                                    cx.notify();
                                 }),
                             )
                             .child(
@@ -404,8 +440,27 @@ impl Render for QuickLauncher {
             .track_focus(&self.focus_handle)
             .on_action(cx.listener(Self::move_up))
             .on_action(cx.listener(Self::move_down))
+            .on_action(cx.listener(Self::on_open_selected))
             .on_action(cx.listener(Self::reveal_selected))
             .on_action(cx.listener(Self::handoff))
+            .on_mouse_move(cx.listener(Self::on_mouse_move))
+            .on_mouse_up(
+                MouseButton::Left,
+                cx.listener(|this, _, win, _| {
+                    if let Some((_, item)) = this.drag_candidate.take() {
+                        open_item(&item.path);
+                        this.state.record_open(&item.path, item.is_dir);
+                        let _ = this.state.ui_tx.send(UiEvent::CloseLauncher);
+                        win.remove_window();
+                    }
+                }),
+            )
+            .on_mouse_up_out(
+                MouseButton::Left,
+                cx.listener(|this, _, _, _| {
+                    this.drag_candidate = None;
+                }),
+            )
             .child(
                 div()
                     .h(px(52.0))

@@ -2,6 +2,16 @@
 
 All notable changes to EverySearch are documented in this file.
 
+## [0.4.4] - 2026-12-07
+
+### Fixed
+- **Outgoing File Drag & Drop (`文件拖拽拖出`)**:
+  - Replaced single-item `GetUIObjectOf` drag-out with full Shell `SHCreateDataObject` + `CF_HDROP` `HGLOBAL` attachment and wired left-drag (`>= 6px` threshold) from both Classic Main Window result rows and Quick Launcher rows so files and folders can be dragged out to File Explorer, Desktop, browsers, and third-party apps.
+- **Quick Launcher (`Alt+Space`) Selection & Auto-Close**:
+  - Replaced `ToggleLauncher` on file open/reveal/`Esc` with an explicit `CloseLauncher` event and single-click open-and-close handling, preventing a race where launching a file or focusing another window accidentally re-opened the launcher.
+- **Filter & Bookmark Manager Input Sizing (`过滤器与书签输入框`)**:
+  - Gave every `TextInput` a unique entity-scoped GPUI ID, fixed `.w_full().min_w_0()` and `12.5px` modal font inheritance in `flex_input_box`/`input_box`, and constrained long filter query labels with `truncate()` so input boxes render cleanly at normal width and height.
+
 ## [0.4.3] - 2026-12-07
 
 ### Fixed

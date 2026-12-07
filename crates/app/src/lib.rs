@@ -277,6 +277,11 @@ fn handle_ui_event(
             }
             *launcher_handle = open_launcher_window(cx, state);
         }
+        UiEvent::CloseLauncher => {
+            if let Some(h) = launcher_handle.take() {
+                let _ = h.update(cx, |_, win, _| win.remove_window());
+            }
+        }
         UiEvent::RebuildIndex => {
             state.rebuild_all();
             if let Some(h) = main_handle {

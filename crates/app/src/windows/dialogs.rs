@@ -1565,11 +1565,15 @@ pub(crate) fn render_filter_manager_modal(
                 })
                 .child(
                     div()
+                        .flex_1()
+                        .min_w_0()
+                        .overflow_hidden()
                         .flex()
                         .items_center()
                         .gap(px(8.0))
                         .child(
                             div()
+                                .flex_shrink_0()
                                 .text_size(px(12.5))
                                 .font_weight(FontWeight::MEDIUM)
                                 .child(i18n::builtin_filter_label(&f.id, &f.name)),
@@ -1577,6 +1581,7 @@ pub(crate) fn render_filter_manager_modal(
                         .when(!f.macro_name.is_empty(), |d| {
                             d.child(
                                 div()
+                                    .flex_shrink_0()
                                     .text_size(px(11.0))
                                     .text_color(theme::accent())
                                     .child(format!("{}:", f.macro_name)),
@@ -1584,13 +1589,17 @@ pub(crate) fn render_filter_manager_modal(
                         })
                         .child(
                             div()
+                                .flex_1()
+                                .min_w_0()
                                 .text_size(px(11.0))
                                 .text_color(theme::text_muted())
+                                .truncate()
                                 .child(f.query.clone()),
                         ),
                 )
                 .child(
                     div()
+                        .flex_shrink_0()
                         .flex()
                         .gap(px(6.0))
                         .child(action_button(
@@ -1640,19 +1649,32 @@ pub(crate) fn render_filter_manager_modal(
                 .bg(theme::surface_alt())
                 .child(
                     div()
+                        .flex_1()
+                        .min_w_0()
+                        .overflow_hidden()
                         .flex()
                         .items_center()
                         .gap(px(8.0))
                         .child(
                             div()
+                                .flex_shrink_0()
                                 .text_size(px(12.5))
                                 .font_weight(FontWeight::MEDIUM)
                                 .child(i18n::starter_bookmark_label(&b.id, &b.name)),
                         )
-                        .child(div().text_size(px(11.0)).text_color(theme::text_muted()).child(b.query.clone())),
+                        .child(
+                            div()
+                                .flex_1()
+                                .min_w_0()
+                                .text_size(px(11.0))
+                                .text_color(theme::text_muted())
+                                .truncate()
+                                .child(b.query.clone()),
+                        ),
                 )
                 .child(
                     div()
+                        .flex_shrink_0()
                         .flex()
                         .gap(px(6.0))
                         .child(action_button(
@@ -1683,8 +1705,10 @@ pub(crate) fn render_filter_manager_modal(
 
     let body = div()
         .id("filter-bm-scroll")
+        .w_full()
         .max_h(px(460.0))
         .overflow_y_scroll()
+        .text_size(px(12.5))
         .flex()
         .flex_col()
         .gap(px(14.0))
@@ -1694,12 +1718,13 @@ pub(crate) fn render_filter_manager_modal(
                 .child(
                     div()
                         .pt(px(6.0))
+                        .w_full()
                         .flex()
                         .items_center()
                         .gap(px(6.0))
-                        .child(input_box(inputs.filter_name_input.clone(), 150.0))
-                        .child(input_box(inputs.filter_macro_input.clone(), 90.0))
-                        .child(input_box(inputs.filter_query_input.clone(), 240.0))
+                        .child(input_box(inputs.filter_name_input.clone(), 130.0))
+                        .child(input_box(inputs.filter_macro_input.clone(), 84.0))
+                        .child(flex_input_box(inputs.filter_query_input.clone()))
                         .child(action_button("add-flt", s.fm_add_filter, true, cx.listener(|this, _, _, cx| {
                             let name = this.dialogs.filter_name_input.read(cx).committed_text().trim().to_owned();
                             let mac = this.dialogs.filter_macro_input.read(cx).committed_text().trim().to_owned();
@@ -1737,10 +1762,11 @@ pub(crate) fn render_filter_manager_modal(
                 .child(
                     div()
                         .pt(px(6.0))
+                        .w_full()
                         .flex()
                         .items_center()
                         .gap(px(6.0))
-                        .child(input_box(inputs.bookmark_name_input.clone(), 260.0))
+                        .child(flex_input_box(inputs.bookmark_name_input.clone()))
                         .child(action_button("add-bm", s.fm_save_bookmark, true, cx.listener(move |this, _, _, cx| {
                             let name = this.dialogs.bookmark_name_input.read(cx).committed_text().trim().to_owned();
                             if name.is_empty() {
@@ -1942,6 +1968,7 @@ fn list_side_button(
 fn flex_input_box(entity: Entity<TextInput>) -> gpui::Div {
     div()
         .flex_1()
+        .min_w_0()
         .h(px(28.0))
         .px(px(8.0))
         .flex()
@@ -1949,22 +1976,39 @@ fn flex_input_box(entity: Entity<TextInput>) -> gpui::Div {
         .rounded(theme::r_sm())
         .border_1()
         .border_color(theme::border_strong())
-        .bg(theme::bg())
-        .child(entity)
+        .bg(theme::surface())
+        .overflow_hidden()
+        .child(
+            div()
+                .flex_1()
+                .min_w_0()
+                .overflow_hidden()
+                .text_size(px(12.5))
+                .child(entity),
+        )
 }
 
 fn input_box(entity: Entity<TextInput>, width: f32) -> gpui::Div {
     div()
         .w(px(width))
-        .h(px(26.0))
+        .flex_shrink_0()
+        .h(px(28.0))
         .px(px(8.0))
         .flex()
         .items_center()
         .rounded(theme::r_sm())
         .border_1()
         .border_color(theme::border_strong())
-        .bg(theme::bg())
-        .child(entity)
+        .bg(theme::surface())
+        .overflow_hidden()
+        .child(
+            div()
+                .flex_1()
+                .min_w_0()
+                .overflow_hidden()
+                .text_size(px(12.5))
+                .child(entity),
+        )
 }
 
 #[cfg(test)]

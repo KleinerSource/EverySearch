@@ -9,8 +9,8 @@ use everysearch_engine::{
 use everysearch_ui::components::highlighted_text;
 use everysearch_ui::theme::{self, TABLE_HEADER_H, TABLE_ROW_H, UiFont as _};
 use gpui::{
-    AnyElement, Context, CursorStyle, FontWeight, IntoElement, MouseButton, Styled as _,
-    Window, div, img, prelude::*, px,
+    AnyElement, Context, CursorStyle, FontWeight, IntoElement, MouseButton, Pixels, Point,
+    Styled as _, Window, div, img, prelude::*, px,
 };
 
 use crate::i18n;
@@ -102,7 +102,7 @@ pub(crate) fn render_header<T: 'static>(
 
 /// Callbacks triggered by row mouse interaction.
 pub(crate) struct RowCallbacks<T> {
-    pub(crate) click: fn(&mut T, usize, ResolvedItem, &mut Window, &mut Context<T>),
+    pub(crate) click: fn(&mut T, usize, ResolvedItem, Point<Pixels>, &mut Window, &mut Context<T>),
     pub(crate) double_click: fn(&mut T, usize, ResolvedItem, &mut Window, &mut Context<T>),
     pub(crate) right_click: fn(&mut T, usize, ResolvedItem, bool, &mut Window, &mut Context<T>),
 }
@@ -229,7 +229,7 @@ pub(crate) fn render_rows<T: 'static>(
                     if ev.click_count >= 2 {
                         on_double(this, row_ix, click_item.clone(), window, cx);
                     } else {
-                        on_click(this, row_ix, click_item.clone(), window, cx);
+                        on_click(this, row_ix, click_item.clone(), ev.position, window, cx);
                     }
                 }),
             )

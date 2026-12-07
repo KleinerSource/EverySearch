@@ -51,6 +51,7 @@ pub(crate) enum UiEvent {
     ShowMain,
     ShowMainWithQuery(String),
     ToggleLauncher,
+    CloseLauncher,
     OpenSettings,
     HotkeysChanged,
     SetHotkeysSuspended(bool),

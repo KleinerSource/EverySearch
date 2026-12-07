@@ -1,10 +1,13 @@
 //! Clipboard operations (`CF_HDROP` files, `CF_UNICODETEXT` paths/names) and outgoing OLE drag-drop.
 
-use std::path::PathBuf;
+use std::mem::ManuallyDrop;
+use std::path::{Path, PathBuf};
 
 use everysearch_engine::wide;
-use windows::Win32::Foundation::{GlobalFree, HANDLE, HGLOBAL, HWND, POINT};
-use windows::Win32::System::Com::IDataObject;
+use windows::Win32::Foundation::{GlobalFree, HANDLE, HGLOBAL, POINT};
+use windows::Win32::System::Com::{
+    CoTaskMemFree, DVASPECT_CONTENT, FORMATETC, IDataObject, STGMEDIUM, STGMEDIUM_0, TYMED_HGLOBAL,
+};
 use windows::Win32::System::DataExchange::{
     CloseClipboard, EmptyClipboard, OpenClipboard, RegisterClipboardFormatW, SetClipboardData,
 };
@@ -15,8 +18,11 @@ use windows::Win32::System::Ole::{
     CF_HDROP, CF_UNICODETEXT, DROPEFFECT, DROPEFFECT_COPY, DROPEFFECT_LINK, DROPEFFECT_MOVE,
     IDropSource, OleInitialize, OleUninitialize,
 };
-use windows::Win32::UI::Shell::{DROPFILES, SHDoDragDrop};
 use windows::Win32::UI::Shell::Common::ITEMIDLIST;
+use windows::Win32::UI::Shell::{
+    DROPFILES, ILFindLastID, IPersistFolder2, SHBindToParent, SHCreateDataObject, SHDoDragDrop,
+    SHParseDisplayName,
+};
 use windows::core::{PCWSTR, w};
 
 /// Copies Unicode text (`paths`, filenames, etc.) onto the Windows clipboard.
@@ -120,34 +126,125 @@ fn hdrop_bytes(paths: &[PathBuf]) -> Vec<u8> {
     bytes
 }
 
+/// An empty `ITEMIDLIST` representing the Shell desktop root.
+static DESKTOP_PIDL: [u16; 1] = [0];
+
+fn common_parent(paths: &[PathBuf]) -> Option<&Path> {
+    let (first, rest) = paths.split_first()?;
+    let parent = first.parent().filter(|p| !p.as_os_str().is_empty())?;
+    rest.iter()
+        .all(|p| p.parent() == Some(parent))
+        .then_some(parent)
+}
+
+fn build_drag_data_object(paths: &[PathBuf]) -> windows::core::Result<IDataObject> {
+    struct Pidls(Vec<*mut ITEMIDLIST>);
+    impl Drop for Pidls {
+        fn drop(&mut self) {
+            for pidl in &self.0 {
+                // SAFETY: each PIDL was allocated with CoTaskMemAlloc by SHParseDisplayName or GetCurFolder.
+                unsafe { CoTaskMemFree(Some(pidl.cast_const().cast())) };
+            }
+        }
+    }
+
+    let plain = || {
+        // SAFETY: builds an empty shell data object without loading third-party handlers.
+        unsafe { SHCreateDataObject::<_, IDataObject>(None, None, None::<&IDataObject>) }
+    };
+    if paths.iter().any(|p| crate::windows::drives::is_network_path(p)) {
+        return plain();
+    }
+
+    let mut pidls = Pidls(Vec::with_capacity(paths.len() + 1));
+    for path in paths {
+        let wide_name = wide(path.as_os_str());
+        let mut pidl: *mut ITEMIDLIST = std::ptr::null_mut();
+        // SAFETY: `wide_name` is NUL-terminated; `pidl` receives an owned allocation.
+        if unsafe { SHParseDisplayName(PCWSTR(wide_name.as_ptr()), None, &raw mut pidl, 0, None) }
+            .is_err()
+        {
+            return plain();
+        }
+        pidls.0.push(pidl);
+    }
+
+    let folder_pidl = common_parent(paths).and_then(|_| {
+        // SAFETY: `pidls.0[0]` is a valid ITEMIDLIST owned by `pidls`.
+        let parent = unsafe { SHBindToParent::<IPersistFolder2>(pidls.0[0].cast_const(), None) }.ok()?;
+        // SAFETY: `parent` is valid; `GetCurFolder` returns a CoTaskMemAlloc'ed ITEMIDLIST.
+        let pidl = unsafe { parent.GetCurFolder() }.ok()?;
+        pidls.0.push(pidl);
+        Some(pidl)
+    });
+
+    let last_id = |pidl: &*mut ITEMIDLIST| {
+        // SAFETY: `pidl` is valid and stays alive inside `pidls`.
+        unsafe { ILFindLastID(pidl.cast_const()) }.cast_const()
+    };
+
+    let (folder, list): (*const ITEMIDLIST, Vec<*const ITEMIDLIST>) = match folder_pidl {
+        Some(folder) => (
+            folder.cast_const(),
+            pidls.0[..paths.len()].iter().map(last_id).collect(),
+        ),
+        None => (
+            DESKTOP_PIDL.as_ptr().cast::<ITEMIDLIST>(),
+            pidls.0.iter().map(|p| p.cast_const()).collect(),
+        ),
+    };
+    // SAFETY: `folder` and every pointer in `list` stay alive for the call; SHCreateDataObject copies them.
+    unsafe { SHCreateDataObject::<_, IDataObject>(Some(folder), Some(&list), None::<&IDataObject>) }
+        .or_else(|_| plain())
+}
+
+fn attach_hdrop(data: &IDataObject, paths: &[PathBuf]) -> bool {
+    let Some(handle) = alloc_global(&hdrop_bytes(paths)) else {
+        return false;
+    };
+    let format = FORMATETC {
+        cfFormat: CF_HDROP.0,
+        ptd: std::ptr::null_mut(),
+        dwAspect: DVASPECT_CONTENT.0,
+        lindex: -1,
+        tymed: TYMED_HGLOBAL.0.cast_unsigned(),
+    };
+    let medium = STGMEDIUM {
+        tymed: TYMED_HGLOBAL.0.cast_unsigned(),
+        u: STGMEDIUM_0 { hGlobal: handle },
+        pUnkForRelease: ManuallyDrop::new(None),
+    };
+    // SAFETY: `format` and `medium` are valid; `fRelease = true` hands `handle` to `data` on success.
+    let ok = unsafe {
+        data.SetData(
+            std::ptr::from_ref(&format),
+            std::ptr::from_ref(&medium),
+            true,
+        )
+    }
+    .is_ok();
+    if !ok {
+        // SAFETY: `SetData` failed so ownership stayed with us; free `handle`.
+        let _ = unsafe { GlobalFree(Some(handle)) };
+    }
+    ok
+}
+
 /// Starts a Windows OLE drag-out operation for `paths` (must be called on the UI thread).
 pub fn drag_files_out(paths: &[PathBuf]) -> bool {
-    use windows::Win32::UI::Shell::{IShellFolder, SHBindToParent, SHParseDisplayName};
     if paths.is_empty() {
         return false;
     }
-    // SAFETY: initializes OLE on the calling thread if not already initialized.
+    // SAFETY: initializes OLE on the calling UI thread if not already initialized.
     let ole_ok = unsafe { OleInitialize(None) }.is_ok();
     let result = (|| -> Option<bool> {
-        let first = paths.first()?;
-        let wf = wide(first.as_os_str());
-        let mut first_pidl: *mut ITEMIDLIST = std::ptr::null_mut();
-        // SAFETY: `wf` is NUL-terminated.
-        unsafe { SHParseDisplayName(PCWSTR(wf.as_ptr()), None, &raw mut first_pidl, 0, None) }
-            .ok()?;
-        let mut child_pidl: *mut ITEMIDLIST = std::ptr::null_mut();
-        // SAFETY: `first_pidl` is valid.
-        let folder: IShellFolder =
-            unsafe { SHBindToParent(first_pidl.cast_const(), Some(&raw mut child_pidl)) }.ok()?;
-        let data: IDataObject =
-            // SAFETY: builds a shell IDataObject for `child_pidl`.
-            unsafe { folder.GetUIObjectOf(HWND::default(), &[child_pidl.cast_const()], None) }
-                .ok()?;
-        // SAFETY: `first_pidl` came from SHParseDisplayName.
-        unsafe { windows::Win32::System::Com::CoTaskMemFree(Some(first_pidl.cast_const().cast())) };
+        let data = build_drag_data_object(paths).ok()?;
+        if !attach_hdrop(&data, paths) {
+            return Some(false);
+        }
         let source: IDropSource = drop_source::BasicDropSource.into();
         let allowed = DROPEFFECT(DROPEFFECT_COPY.0 | DROPEFFECT_MOVE.0 | DROPEFFECT_LINK.0);
-        // SAFETY: runs OLE drag-drop loop until drop or Escape.
+        // SAFETY: runs OLE modal drag-drop loop until drop or Escape.
         let eff = unsafe { SHDoDragDrop(None, &data, &source, allowed) }.ok()?;
         Some(eff.0 != 0)
     })();
@@ -193,5 +290,35 @@ mod drop_source {
             const DRAGDROP_S_USEDEFAULTCURSORS: HRESULT = HRESULT(0x0004_0102);
             DRAGDROP_S_USEDEFAULTCURSORS
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::path::{Path, PathBuf};
+
+    use windows::Win32::UI::Shell::DROPFILES;
+
+    use super::{common_parent, hdrop_bytes};
+
+    #[test]
+    fn builds_wide_double_nul_hdrop_payload() {
+        let bytes = hdrop_bytes(&[PathBuf::from(r"C:\tmp\a.txt"), PathBuf::from(r"C:\tmp\b.txt")]);
+        let hdr_size = size_of::<DROPFILES>();
+        assert!(bytes.len() > hdr_size + 4);
+        assert_eq!(bytes.len() - 2, hdr_size + 2 * (r"C:\tmp\a.txt".len() + 1 + r"C:\tmp\b.txt".len() + 1));
+        assert_eq!(&bytes[bytes.len() - 4..], &[0, 0, 0, 0]);
+    }
+
+    #[test]
+    fn detects_common_parent_folder() {
+        assert_eq!(
+            common_parent(&[PathBuf::from(r"C:\a\1.txt"), PathBuf::from(r"C:\a\2.txt")]),
+            Some(Path::new(r"C:\a"))
+        );
+        assert_eq!(
+            common_parent(&[PathBuf::from(r"C:\a\1.txt"), PathBuf::from(r"D:\b\2.txt")]),
+            None
+        );
     }
 }

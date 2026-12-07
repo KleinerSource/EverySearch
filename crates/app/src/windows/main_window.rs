@@ -2,6 +2,7 @@
 //! virtualized multi-column result table, collapsible preview pane, status bar, and modal dialogs.
 
 use std::ops::Range;
+use std::path::PathBuf;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::time::Instant;
@@ -11,7 +12,9 @@ use everysearch_engine::{
     SortColumn, SortOrder, SortSpec,
 };
 use everysearch_platform::hotkey::Chord;
-use everysearch_platform::windows::drag_drop::{copy_files_to_clipboard, copy_text_to_clipboard};
+use everysearch_platform::windows::drag_drop::{
+    copy_files_to_clipboard, copy_text_to_clipboard, drag_files_out,
+};
 use everysearch_platform::windows::menu::show_shell_context_menu;
 use everysearch_platform::windows::shell::{
     delete_items, open_item, open_terminal, reveal_in_explorer, show_properties,
@@ -20,9 +23,9 @@ use everysearch_ui::components::{action_button, pill_toggle, status_pill};
 use everysearch_ui::text_input::{InputEvent, TextInput};
 use everysearch_ui::theme::{self, ThemeMode, UiFont as _, apply_mode};
 use gpui::{
-    App, Context, Entity, FocusHandle, Focusable, KeyBinding, KeyDownEvent, Render, ScrollStrategy,
-    Styled as _, Subscription, UniformListScrollHandle, Window, actions, div, prelude::*, px,
-    uniform_list,
+    App, Context, Entity, FocusHandle, Focusable, KeyBinding, KeyDownEvent, MouseButton,
+    MouseMoveEvent, Pixels, Point, Render, ScrollStrategy, Styled as _, Subscription,
+    UniformListScrollHandle, Window, actions, div, prelude::*, px, uniform_list,
 };
 
 use crate::build_info;
@@ -144,6 +147,7 @@ pub(crate) struct MainWindow {
     pub(crate) quick_look_open: bool,
     pub(crate) quick_look_zoom: f32,
     pub(crate) quick_look_pdf_page: u32,
+    drag_candidate: Option<(Point<Pixels>, PathBuf)>,
     search_gen: Arc<AtomicU64>,
     cancel_search: Arc<AtomicBool>,
     _subs: Vec<Subscription>,
@@ -205,6 +209,7 @@ impl MainWindow {
             quick_look_open: false,
             quick_look_zoom: 1.0,
             quick_look_pdf_page: 0,
+            drag_candidate: None,
             search_gen: Arc::new(AtomicU64::new(0)),
             cancel_search: Arc::new(AtomicBool::new(false)),
             _subs: vec![sub_input],
@@ -668,6 +673,29 @@ impl MainWindow {
     fn on_zoom_reset(&mut self, _: &ZoomReset, _: &mut Window, cx: &mut Context<Self>) {
         self.reset_quick_look_zoom(cx);
     }
+
+    fn on_window_mouse_move(
+        &mut self,
+        ev: &MouseMoveEvent,
+        _: &mut Window,
+        _: &mut Context<Self>,
+    ) {
+        if ev.pressed_button != Some(MouseButton::Left) {
+            self.drag_candidate = None;
+            return;
+        }
+        let Some((origin, _)) = &self.drag_candidate else {
+            return;
+        };
+        if (ev.position.x - origin.x).abs() >= px(6.0)
+            || (ev.position.y - origin.y).abs() >= px(6.0)
+        {
+            let Some((_, path)) = self.drag_candidate.take() else {
+                return;
+            };
+            let _ = drag_files_out(&[path]);
+        }
+    }
 }
 
 fn keystroke_to_chord(ks: &gpui::Keystroke) -> Option<Chord> {
@@ -715,10 +743,12 @@ fn handle_row_click(
     this: &mut MainWindow,
     row: usize,
     item: ResolvedItem,
+    pos: Point<Pixels>,
     window: &mut Window,
     cx: &mut Context<MainWindow>,
 ) {
     this.table_focus.focus(window, cx);
+    this.drag_candidate = Some((pos, item.path.clone()));
     this.select_row(row, Some(item), cx);
 }
 
@@ -729,6 +759,7 @@ fn handle_row_double_click(
     _: &mut Window,
     cx: &mut Context<MainWindow>,
 ) {
+    this.drag_candidate = None;
     this.select_row(row, Some(item.clone()), cx);
     open_item(&item.path);
     this.state.record_open(&item.path, item.is_dir);
@@ -947,6 +978,19 @@ impl Render for MainWindow {
             .on_action(cx.listener(Self::on_zoom_out))
             .on_action(cx.listener(Self::on_zoom_reset))
             .on_key_down(cx.listener(Self::on_hotkey_record_keydown))
+            .on_mouse_move(cx.listener(Self::on_window_mouse_move))
+            .on_mouse_up(
+                MouseButton::Left,
+                cx.listener(|this, _, _, _| {
+                    this.drag_candidate = None;
+                }),
+            )
+            .on_mouse_up_out(
+                MouseButton::Left,
+                cx.listener(|this, _, _, _| {
+                    this.drag_candidate = None;
+                }),
+            )
             // Search & action bar
             .child(
                 div()
