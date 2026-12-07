@@ -10,6 +10,7 @@ use everysearch_engine::{
     BookmarkDef, MultiResultSet, OrPrecedence, ParsedQuery, QueryModifiers, ResolvedItem,
     SortColumn, SortOrder, SortSpec,
 };
+use everysearch_platform::hotkey::Chord;
 use everysearch_platform::windows::drag_drop::{copy_files_to_clipboard, copy_text_to_clipboard};
 use everysearch_platform::windows::menu::show_shell_context_menu;
 use everysearch_platform::windows::shell::{
@@ -19,8 +20,9 @@ use everysearch_ui::components::{action_button, pill_toggle, status_pill};
 use everysearch_ui::text_input::{InputEvent, TextInput};
 use everysearch_ui::theme::{self, ThemeMode, UiFont as _, apply_mode};
 use gpui::{
-    App, Context, Entity, FocusHandle, Focusable, KeyBinding, Render, ScrollStrategy, Styled as _,
-    Subscription, UniformListScrollHandle, Window, actions, div, prelude::*, px, uniform_list,
+    App, Context, Entity, FocusHandle, Focusable, KeyBinding, KeyDownEvent, Render, ScrollStrategy,
+    Styled as _, Subscription, UniformListScrollHandle, Window, actions, div, prelude::*, px,
+    uniform_list,
 };
 
 use crate::build_info;
@@ -29,7 +31,8 @@ use crate::settings::ColumnWidths;
 use crate::state::{AppState, PreviewData, UiEvent, extract_content_needle};
 use crate::update::UpdateStatus;
 use crate::windows::dialogs::{
-    ActiveDialog, DialogInputs, SettingsTab, render_filter_manager_modal, render_settings_modal,
+    self, ActiveDialog, DialogInputs, SettingsTab, render_filter_manager_modal,
+    render_settings_modal,
 };
 use crate::windows::preview_pane::render_preview_pane;
 use crate::windows::quick_look::render_quick_look_overlay;
@@ -124,7 +127,7 @@ pub(crate) fn bind_keys(cx: &mut App) {
 pub(crate) struct MainWindow {
     pub(crate) state: Arc<AppState>,
     search_input: Entity<TextInput>,
-    focus_handle: FocusHandle,
+    pub(crate) focus_handle: FocusHandle,
     table_focus: FocusHandle,
     scroll: UniformListScrollHandle,
     results: MultiResultSet,
@@ -600,12 +603,44 @@ impl MainWindow {
     }
 
     fn on_dismiss_overlay(&mut self, _: &DismissOverlay, _: &mut Window, cx: &mut Context<Self>) {
-        if self.quick_look_open {
+        if self.dialogs.recording_hotkey.is_some() {
+            dialogs::stop_hotkey_recording(self, true);
+            cx.notify();
+        } else if self.quick_look_open {
             self.quick_look_open = false;
             cx.notify();
         } else if self.active_dialog != ActiveDialog::None {
             self.active_dialog = ActiveDialog::None;
             cx.notify();
+        }
+    }
+
+    fn on_hotkey_record_keydown(
+        &mut self,
+        ev: &KeyDownEvent,
+        _: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if self.active_dialog != ActiveDialog::Settings {
+            return;
+        }
+        let Some(target) = self.dialogs.recording_hotkey else {
+            return;
+        };
+        cx.stop_propagation();
+        let ks = &ev.keystroke;
+        if ks.key.eq_ignore_ascii_case("escape")
+            && !ks.modifiers.control
+            && !ks.modifiers.alt
+            && !ks.modifiers.shift
+            && !ks.modifiers.platform
+        {
+            dialogs::stop_hotkey_recording(self, true);
+            cx.notify();
+            return;
+        }
+        if let Some(chord) = keystroke_to_chord(ks) {
+            dialogs::apply_recorded_hotkey(self, target, &chord, cx);
         }
     }
 
@@ -628,6 +663,47 @@ impl MainWindow {
     fn on_zoom_reset(&mut self, _: &ZoomReset, _: &mut Window, cx: &mut Context<Self>) {
         self.reset_quick_look_zoom(cx);
     }
+}
+
+fn keystroke_to_chord(ks: &gpui::Keystroke) -> Option<Chord> {
+    let raw_key = ks.key.trim().to_ascii_lowercase();
+    if matches!(
+        raw_key.as_str(),
+        "" | "control"
+            | "ctrl"
+            | "alt"
+            | "shift"
+            | "platform"
+            | "meta"
+            | "super"
+            | "win"
+            | "windows"
+            | "command"
+            | "fn"
+            | "function"
+    ) {
+        return None;
+    }
+    let key_part = if raw_key == " " {
+        "space".to_owned()
+    } else {
+        raw_key
+    };
+    let mut parts = Vec::with_capacity(5);
+    if ks.modifiers.control {
+        parts.push("ctrl");
+    }
+    if ks.modifiers.alt {
+        parts.push("alt");
+    }
+    if ks.modifiers.shift {
+        parts.push("shift");
+    }
+    if ks.modifiers.platform {
+        parts.push("win");
+    }
+    parts.push(&key_part);
+    Chord::parse(&parts.join("-"))
 }
 
 fn handle_row_click(
@@ -865,6 +941,7 @@ impl Render for MainWindow {
             .on_action(cx.listener(Self::on_zoom_in))
             .on_action(cx.listener(Self::on_zoom_out))
             .on_action(cx.listener(Self::on_zoom_reset))
+            .on_key_down(cx.listener(Self::on_hotkey_record_keydown))
             // Search & action bar
             .child(
                 div()
@@ -927,6 +1004,9 @@ impl Render for MainWindow {
                             );
                         }
                         cx.notify();
+                    })))
+                    .child(action_button("btn-launcher", s.btn_launcher, false, cx.listener(|this, _, _, _| {
+                        let _ = this.state.ui_tx.send(UiEvent::ToggleLauncher);
                     })))
                     .child(action_button("btn-filters", s.btn_filters, false, cx.listener(|this, _, _, cx| {
                         this.active_dialog = ActiveDialog::FilterManager;

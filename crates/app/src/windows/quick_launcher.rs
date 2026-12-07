@@ -3,7 +3,7 @@
 use std::path::PathBuf;
 use std::sync::Arc;
 use std::sync::atomic::AtomicBool;
-use std::time::{SystemTime, UNIX_EPOCH};
+use std::time::{Instant, SystemTime, UNIX_EPOCH};
 
 use everysearch_engine::{IndexHit, NameMatch};
 use everysearch_platform::windows::shell::{open_item, reveal_in_explorer};
@@ -64,6 +64,7 @@ pub(crate) struct QuickLauncher {
     selected: usize,
     focus_handle: FocusHandle,
     scroll: UniformListScrollHandle,
+    opened_at: Instant,
     _subs: Vec<Subscription>,
 }
 
@@ -87,9 +88,10 @@ impl QuickLauncher {
             }
         });
         let sub_blur = cx.observe_window_activation(window, |this, win, _| {
-            if !win.is_window_active() {
+            if this.opened_at.elapsed() >= std::time::Duration::from_millis(150)
+                && !win.is_window_active()
+            {
                 win.remove_window();
-                let _ = &this.state;
             }
         });
         let mut me = Self {
@@ -99,6 +101,7 @@ impl QuickLauncher {
             selected: 0,
             focus_handle,
             scroll: UniformListScrollHandle::new(),
+            opened_at: Instant::now(),
             _subs: vec![sub_input, sub_blur],
         };
         me.run_query(cx);

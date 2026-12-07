@@ -9,6 +9,21 @@ pub enum HotkeyTarget {
     QuickLauncher,
 }
 
+/// Live Windows registration state for a configured global hotkey slot.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum HotkeyStatus {
+    /// No hotkey configured for this slot.
+    Disabled,
+    /// Registered successfully with Windows; holds display label (e.g. `Alt+Space`).
+    Registered(String),
+    /// Chord text could not be parsed or lacks required modifiers.
+    Invalid,
+    /// Already registered by another application or conflicting slot.
+    Conflict,
+    /// Other OS registration failure message.
+    Failed(String),
+}
+
 /// Key combination in normalized lowercase form (e.g. `ctrl-alt-e`, `alt-space`).
 #[derive(Clone, Debug, PartialEq, Eq)]
 #[expect(clippy::struct_excessive_bools, reason = "one flag per modifier key")]
@@ -25,8 +40,61 @@ pub struct Chord {
     pub key: String,
 }
 
+fn strip_mod<'a>(s: &'a str, name: &str) -> Option<&'a str> {
+    let rest = s.strip_prefix(name)?.trim_start();
+    rest.strip_prefix('-')
+        .or_else(|| rest.strip_prefix('+'))
+        .map(str::trim_start)
+}
+
+fn normalize_key_name(raw: &str) -> &str {
+    match raw.trim() {
+        "esc" => "escape",
+        "del" => "delete",
+        "ins" => "insert",
+        "pgup" => "pageup",
+        "pgdn" => "pagedown",
+        "return" => "enter",
+        "plus" | "+" => "=",
+        other => other,
+    }
+}
+
+fn is_function_key(key: &str) -> bool {
+    key.strip_prefix('f')
+        .and_then(|n| n.parse::<u32>().ok())
+        .is_some_and(|n| (1..=24).contains(&n))
+}
+
+fn format_key_label(key: &str) -> String {
+    if key.len() == 1 {
+        return key.to_ascii_uppercase();
+    }
+    if is_function_key(key) {
+        return key.to_ascii_uppercase();
+    }
+    match key {
+        "space" => "Space".to_owned(),
+        "enter" => "Enter".to_owned(),
+        "tab" => "Tab".to_owned(),
+        "escape" => "Esc".to_owned(),
+        "backspace" => "Backspace".to_owned(),
+        "delete" => "Delete".to_owned(),
+        "insert" => "Insert".to_owned(),
+        "home" => "Home".to_owned(),
+        "end" => "End".to_owned(),
+        "pageup" => "PageUp".to_owned(),
+        "pagedown" => "PageDown".to_owned(),
+        "left" => "Left".to_owned(),
+        "up" => "Up".to_owned(),
+        "right" => "Right".to_owned(),
+        "down" => "Down".to_owned(),
+        other => other.to_owned(),
+    }
+}
+
 impl Chord {
-    /// Parses `ctrl-alt-e`, `alt-space`, `win-f`.
+    /// Parses `ctrl-alt-e`, `Alt+Space`, `Ctrl + Shift + Space`, or `win-f`.
     #[must_use]
     pub fn parse(text: &str) -> Option<Self> {
         let lower = text.trim().to_ascii_lowercase();
@@ -39,22 +107,29 @@ impl Chord {
         };
         let mut rest = lower.as_str();
         loop {
-            let (flag, tail) = if let Some(tail) = rest.strip_prefix("ctrl-") {
-                (&mut chord.ctrl, tail)
-            } else if let Some(tail) = rest.strip_prefix("alt-") {
-                (&mut chord.alt, tail)
-            } else if let Some(tail) = rest.strip_prefix("shift-") {
-                (&mut chord.shift, tail)
-            } else if let Some(tail) = rest.strip_prefix("win-") {
-                (&mut chord.win, tail)
+            if let Some(tail) = strip_mod(rest, "ctrl").or_else(|| strip_mod(rest, "control")) {
+                chord.ctrl = true;
+                rest = tail;
+            } else if let Some(tail) = strip_mod(rest, "alt").or_else(|| strip_mod(rest, "option")) {
+                chord.alt = true;
+                rest = tail;
+            } else if let Some(tail) = strip_mod(rest, "shift") {
+                chord.shift = true;
+                rest = tail;
+            } else if let Some(tail) = strip_mod(rest, "win")
+                .or_else(|| strip_mod(rest, "super"))
+                .or_else(|| strip_mod(rest, "meta"))
+                .or_else(|| strip_mod(rest, "cmd"))
+            {
+                chord.win = true;
+                rest = tail;
             } else {
                 break;
-            };
-            *flag = true;
-            rest = tail;
+            }
         }
-        virtual_key(rest)?;
-        chord.key = rest.to_owned();
+        let key_norm = normalize_key_name(rest);
+        virtual_key(key_norm)?;
+        key_norm.clone_into(&mut chord.key);
         Some(chord)
     }
 
@@ -62,6 +137,52 @@ impl Chord {
     #[must_use]
     pub const fn has_command_modifier(&self) -> bool {
         self.ctrl || self.alt || self.win
+    }
+
+    /// True when the chord is safe to register globally (has Ctrl/Alt/Win or is F1–F24).
+    #[must_use]
+    pub fn is_safe_global(&self) -> bool {
+        self.has_command_modifier() || is_function_key(&self.key)
+    }
+
+    /// Returns normalized lowercase persistence form (e.g. `alt-space`, `ctrl-alt-f`).
+    #[must_use]
+    pub fn canonical(&self) -> String {
+        let mut parts = Vec::with_capacity(5);
+        if self.ctrl {
+            parts.push("ctrl");
+        }
+        if self.alt {
+            parts.push("alt");
+        }
+        if self.shift {
+            parts.push("shift");
+        }
+        if self.win {
+            parts.push("win");
+        }
+        parts.push(&self.key);
+        parts.join("-")
+    }
+
+    /// Returns human-readable `+`-joined display form (e.g. `Alt+Space`, `Ctrl+Alt+F`).
+    #[must_use]
+    pub fn display_label(&self) -> String {
+        let mut parts = Vec::with_capacity(5);
+        if self.ctrl {
+            parts.push("Ctrl".to_owned());
+        }
+        if self.alt {
+            parts.push("Alt".to_owned());
+        }
+        if self.shift {
+            parts.push("Shift".to_owned());
+        }
+        if self.win {
+            parts.push("Win".to_owned());
+        }
+        parts.push(format_key_label(&self.key));
+        parts.join("+")
     }
 }
 
@@ -122,4 +243,54 @@ pub enum HotkeyError {
     /// OS registration error.
     #[error("{0}")]
     Failed(String),
+}
+
+#[cfg(test)]
+mod tests {
+    use super::Chord;
+
+    #[test]
+    fn parses_plus_and_hyphen_chords_and_formats_labels() {
+        let c1 = Chord::parse("Alt+Space");
+        assert!(c1.is_some());
+        if let Some(c1) = c1 {
+            assert_eq!(c1.canonical(), "alt-space");
+            assert_eq!(c1.display_label(), "Alt+Space");
+            assert!(c1.is_safe_global());
+        }
+
+        let c2 = Chord::parse("Ctrl + Shift + Space");
+        assert!(c2.is_some());
+        if let Some(c2) = c2 {
+            assert_eq!(c2.canonical(), "ctrl-shift-space");
+            assert_eq!(c2.display_label(), "Ctrl+Shift+Space");
+            assert!(c2.is_safe_global());
+        }
+
+        let c3 = Chord::parse("ctrl-alt-f");
+        assert!(c3.is_some());
+        if let Some(c3) = c3 {
+            assert_eq!(c3.display_label(), "Ctrl+Alt+F");
+        }
+
+        let c4 = Chord::parse("Ctrl+-");
+        assert!(c4.is_some());
+        if let Some(c4) = c4 {
+            assert_eq!(c4.canonical(), "ctrl--");
+            assert_eq!(c4.display_label(), "Ctrl+-");
+        }
+
+        let bare = Chord::parse("f");
+        assert!(bare.is_some());
+        if let Some(bare) = bare {
+            assert!(!bare.is_safe_global());
+        }
+
+        let f9 = Chord::parse("F9");
+        assert!(f9.is_some());
+        if let Some(f9) = f9 {
+            assert!(f9.is_safe_global());
+            assert_eq!(f9.display_label(), "F9");
+        }
+    }
 }

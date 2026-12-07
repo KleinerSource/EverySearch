@@ -2,6 +2,15 @@
 
 All notable changes to EverySearch are documented in this file.
 
+## [0.4.2] - 2026-12-07
+
+### Added & Fixed
+- **Global Hotkey Live Reload & Press-to-Record (`全局快捷键实时生效与录制`)**:
+  - Added immediate zero-restart global hotkey re-registration (`HotkeysChanged` / `SetHotkeysSuspended`) whenever hotkeys are edited, recorded, reset, or toggled in **Settings → Hotkeys**.
+  - Decoupled Windows `RegisterHotKey` slots (`MainWindow` & `QuickLauncher`) so a single conflict (e.g. `Alt+Space` taken by another app) no longer disables the other hotkey and now reports exact live status (`Active`, `Conflict`, `Invalid`, `Disabled`).
+  - Upgraded **Settings → Hotkeys** with `+`/`-` chord parsing (`Alt+Space`, `Ctrl+Alt+F`), live registration status indicators, press-to-record capture (`Record` / `录制按键`), quick launcher preset pills (`Alt+Space`, `Ctrl+Space`, `Alt+Q`, `Ctrl+Shift+Space`, `Ctrl+Alt+Space`), `Disable`, `Reset Defaults`, `Open Floating Box`, and a top-bar `Launcher` (`悬浮框`) button.
+  - Added explicit foreground window activation (`activate_window`) and a `150ms` activation blur guard on `QuickLauncher` so summoning the floating search box via global hotkey reliably focuses its input.
+
 ## [0.4.1] - 2026-12-07
 
 ### Changed

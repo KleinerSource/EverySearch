@@ -6,7 +6,7 @@ use std::sync::Arc;
 
 use everysearch_engine::{BookmarkDef, FilterDef, SortSpec};
 use everysearch_indexd::client::{installed, installed_version};
-use everysearch_platform::hotkey::Chord;
+use everysearch_platform::hotkey::{Chord, HotkeyStatus, HotkeyTarget};
 use everysearch_platform::windows::drives::{
     VolumeInfo, VolumeKind, is_network_path, normalize_volume_root,
 };
@@ -15,14 +15,14 @@ use everysearch_ui::components::{action_button, modal_shell, pill_toggle, status
 use everysearch_ui::text_input::TextInput;
 use everysearch_ui::theme::{self, ThemeMode};
 use gpui::{
-    AnyElement, ClickEvent, CursorStyle, Entity, FontWeight, MouseButton, Styled as _, Window, div,
-    prelude::*, px,
+    AnyElement, ClickEvent, CursorStyle, Entity, FontWeight, Hsla, MouseButton, Styled as _,
+    Window, div, prelude::*, px,
 };
 
 use crate::build_info;
 use crate::i18n::{self, Language};
 use crate::settings::Settings;
-use crate::state::{AppState, NetworkVolumeState};
+use crate::state::{AppState, NetworkVolumeState, UiEvent};
 use crate::update::UpdateStatus;
 use crate::windows::main_window::MainWindow;
 
@@ -72,6 +72,7 @@ pub(crate) struct DialogInputs {
     pub(crate) bookmark_name_input: Entity<TextInput>,
     pub(crate) selected_exclude_name: Option<usize>,
     pub(crate) selected_exclude_path: Option<usize>,
+    pub(crate) recording_hotkey: Option<HotkeyTarget>,
     pub(crate) status_note: Option<String>,
 }
 
@@ -82,13 +83,17 @@ impl DialogInputs {
         let exclude_name_input = cx.new(|cx| TextInput::new(s.ph_exclude_name, cx));
         let exclude_path_input = cx.new(|cx| TextInput::new(s.ph_exclude_path, cx));
         let main_hotkey_input = cx.new(|cx| {
-            let mut inp = TextInput::new("ctrl-alt-f", cx);
-            inp.set_text(settings.main_hotkey.clone(), cx);
+            let mut inp = TextInput::new("Ctrl+Alt+F", cx);
+            let display = Chord::parse(&settings.main_hotkey)
+                .map_or_else(|| settings.main_hotkey.clone(), |c| c.display_label());
+            inp.set_text(display, cx);
             inp
         });
         let launcher_hotkey_input = cx.new(|cx| {
-            let mut inp = TextInput::new("alt-space", cx);
-            inp.set_text(settings.launcher_hotkey.clone(), cx);
+            let mut inp = TextInput::new("Alt+Space", cx);
+            let display = Chord::parse(&settings.launcher_hotkey)
+                .map_or_else(|| settings.launcher_hotkey.clone(), |c| c.display_label());
+            inp.set_text(display, cx);
             inp
         });
         let filter_name_input = cx.new(|cx| TextInput::new(s.ph_filter_name, cx));
@@ -107,6 +112,7 @@ impl DialogInputs {
             bookmark_name_input,
             selected_exclude_name: None,
             selected_exclude_path: None,
+            recording_hotkey: None,
             status_note: None,
         }
     }
@@ -241,7 +247,7 @@ pub(crate) fn render_settings_modal(
         SettingsTab::General => render_tab_general(&settings, cx),
         SettingsTab::Indexes => render_tab_indexes(state, inputs, &settings, cx),
         SettingsTab::Exclude => render_tab_exclude(inputs, &settings, cx),
-        SettingsTab::Hotkeys => render_tab_hotkeys(inputs, cx),
+        SettingsTab::Hotkeys => render_tab_hotkeys(state, inputs, cx),
         SettingsTab::Service => render_tab_service(inputs, cx),
         SettingsTab::Updates => render_updates_section(state, &settings, cx).into_any_element(),
     };
@@ -266,6 +272,7 @@ pub(crate) fn render_settings_modal(
         .into_any_element();
 
     let close_btn = cx.listener(|this, _, _, cx| {
+        stop_hotkey_recording(this, true);
         this.active_dialog = ActiveDialog::None;
         cx.notify();
     });
@@ -276,6 +283,7 @@ pub(crate) fn render_settings_modal(
         780.0,
         move |_, cx| {
             let _ = entity.update(cx, |this, cx| {
+                stop_hotkey_recording(this, true);
                 this.active_dialog = ActiveDialog::None;
                 cx.notify();
             });
@@ -318,6 +326,7 @@ fn nav_tab_btn(
         .cursor(CursorStyle::PointingHand)
         .hover(|s| if active { s } else { s.bg(theme::surface_alt()) })
         .on_click(cx.listener(move |this, _, _, cx| {
+            stop_hotkey_recording(this, true);
             this.settings_tab = tab;
             cx.notify();
         }))
@@ -1144,50 +1153,305 @@ fn render_exclude_paths_card(
     )
 }
 
+const LAUNCHER_HOTKEY_PRESETS: &[&str] = &[
+    "Alt+Space",
+    "Ctrl+Space",
+    "Alt+Q",
+    "Ctrl+Shift+Space",
+    "Ctrl+Alt+Space",
+];
+
+/// Ends active hotkey keystroke recording and optionally resumes global hotkeys.
+pub(crate) fn stop_hotkey_recording(win: &mut MainWindow, resume: bool) {
+    if win.dialogs.recording_hotkey.take().is_some() && resume {
+        let _ = win.state.ui_tx.send(UiEvent::SetHotkeysSuspended(false));
+    }
+}
+
+/// Validates and applies a newly captured keystroke chord to the target hotkey slot.
+pub(crate) fn apply_recorded_hotkey(
+    win: &mut MainWindow,
+    target: HotkeyTarget,
+    chord: &Chord,
+    cx: &mut gpui::Context<MainWindow>,
+) {
+    let s = i18n::strings();
+    if !chord.is_safe_global() {
+        win.dialogs.status_note = Some(s.note_hotkey_need_mod.to_owned());
+        cx.notify();
+        return;
+    }
+    let canon = chord.canonical();
+    let label = chord.display_label();
+    let mut next = win.state.settings.read().clone();
+    let other = match target {
+        HotkeyTarget::MainWindow => &next.launcher_hotkey,
+        HotkeyTarget::QuickLauncher => &next.main_hotkey,
+    };
+    if let Some(other_chord) = Chord::parse(other)
+        && other_chord.canonical() == canon
+    {
+        win.dialogs.status_note = Some(s.note_hotkey_duplicate.to_owned());
+        stop_hotkey_recording(win, true);
+        cx.notify();
+        return;
+    }
+    match target {
+        HotkeyTarget::MainWindow => {
+            next.main_hotkey = canon;
+            win.dialogs
+                .main_hotkey_input
+                .update(cx, |i, cx| i.set_text(label, cx));
+        }
+        HotkeyTarget::QuickLauncher => {
+            next.launcher_hotkey = canon;
+            win.dialogs
+                .launcher_hotkey_input
+                .update(cx, |i, cx| i.set_text(label, cx));
+        }
+    }
+    win.dialogs.recording_hotkey = None;
+    win.state.update_settings(next);
+    let _ = win.state.ui_tx.send(UiEvent::SetHotkeysSuspended(false));
+    win.dialogs.status_note = Some(s.note_hotkeys_saved.to_owned());
+    cx.notify();
+}
+
+fn hotkey_status_badge(st: &HotkeyStatus) -> (String, Hsla) {
+    let s = i18n::strings();
+    match st {
+        HotkeyStatus::Disabled => (s.hk_status_disabled.to_owned(), theme::text_muted()),
+        HotkeyStatus::Registered(label) => (i18n::fmt_hk_active(label), theme::success()),
+        HotkeyStatus::Invalid => (s.hk_status_invalid.to_owned(), theme::danger()),
+        HotkeyStatus::Conflict => (s.hk_status_conflict.to_owned(), theme::warning()),
+        HotkeyStatus::Failed(err) => (err.clone(), theme::danger()),
+    }
+}
+
+fn parse_validated_hotkey(raw: &str) -> Result<String, &'static str> {
+    let s = i18n::strings();
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return Ok(String::new());
+    }
+    let Some(chord) = Chord::parse(trimmed) else {
+        return Err(s.note_invalid_hotkey);
+    };
+    if !chord.is_safe_global() {
+        return Err(s.note_hotkey_need_mod);
+    }
+    Ok(chord.canonical())
+}
+
+fn apply_hotkeys_from_inputs(win: &mut MainWindow, cx: &mut gpui::Context<MainWindow>) {
+    let s = i18n::strings();
+    stop_hotkey_recording(win, false);
+    let main_raw = win.dialogs.main_hotkey_input.read(cx).committed_text();
+    let launch_raw = win.dialogs.launcher_hotkey_input.read(cx).committed_text();
+    let main_canon = match parse_validated_hotkey(&main_raw) {
+        Ok(c) => c,
+        Err(msg) => {
+            win.dialogs.status_note = Some(msg.to_owned());
+            cx.notify();
+            return;
+        }
+    };
+    let launch_canon = match parse_validated_hotkey(&launch_raw) {
+        Ok(c) => c,
+        Err(msg) => {
+            win.dialogs.status_note = Some(msg.to_owned());
+            cx.notify();
+            return;
+        }
+    };
+    if !main_canon.is_empty() && main_canon == launch_canon {
+        win.dialogs.status_note = Some(s.note_hotkey_duplicate.to_owned());
+        cx.notify();
+        return;
+    }
+    let main_disp = Chord::parse(&main_canon).map_or_else(String::new, |c| c.display_label());
+    let launch_disp = Chord::parse(&launch_canon).map_or_else(String::new, |c| c.display_label());
+    win.dialogs
+        .main_hotkey_input
+        .update(cx, |i, cx| i.set_text(main_disp, cx));
+    win.dialogs
+        .launcher_hotkey_input
+        .update(cx, |i, cx| i.set_text(launch_disp, cx));
+
+    let mut next = win.state.settings.read().clone();
+    next.main_hotkey = main_canon;
+    next.launcher_hotkey = launch_canon;
+    win.state.update_settings(next);
+    win.dialogs.status_note = Some(s.note_hotkeys_saved.to_owned());
+    cx.notify();
+}
+
+fn render_hotkey_row(
+    id_prefix: &'static str,
+    target: HotkeyTarget,
+    label: &'static str,
+    input: Entity<TextInput>,
+    status: &HotkeyStatus,
+    recording: Option<HotkeyTarget>,
+    cx: &mut gpui::Context<MainWindow>,
+) -> gpui::Div {
+    let s = i18n::strings();
+    let is_rec = recording == Some(target);
+    let (badge_txt, badge_col) = hotkey_status_badge(status);
+    let rec_label = if is_rec { s.btn_recording } else { s.btn_record };
+
+    div()
+        .p(px(10.0))
+        .rounded(theme::r_sm())
+        .border_1()
+        .border_color(if is_rec { theme::accent() } else { theme::border() })
+        .bg(theme::bg())
+        .flex()
+        .flex_col()
+        .gap(px(6.0))
+        .child(
+            div()
+                .flex()
+                .items_center()
+                .justify_between()
+                .gap(px(8.0))
+                .child(div().text_size(px(12.0)).font_weight(FontWeight::MEDIUM).child(label))
+                .child(status_pill(badge_txt, badge_col)),
+        )
+        .child(
+            div()
+                .flex()
+                .items_center()
+                .gap(px(6.0))
+                .child(flex_input_box(input))
+                .child(action_button(
+                    format!("{id_prefix}-rec"),
+                    rec_label,
+                    is_rec,
+                    cx.listener(move |this, _, win, cx| {
+                        if this.dialogs.recording_hotkey == Some(target) {
+                            stop_hotkey_recording(this, true);
+                        } else {
+                            this.dialogs.recording_hotkey = Some(target);
+                            let _ = this.state.ui_tx.send(UiEvent::SetHotkeysSuspended(true));
+                            this.focus_handle.focus(win, cx);
+                        }
+                        cx.notify();
+                    }),
+                ))
+                .child(action_button(
+                    format!("{id_prefix}-clr"),
+                    s.btn_clear_hotkey,
+                    false,
+                    cx.listener(move |this, _, _, cx| {
+                        stop_hotkey_recording(this, false);
+                        let mut next = this.state.settings.read().clone();
+                        match target {
+                            HotkeyTarget::MainWindow => {
+                                next.main_hotkey.clear();
+                                this.dialogs.main_hotkey_input.update(cx, |i, cx| i.set_text("", cx));
+                            }
+                            HotkeyTarget::QuickLauncher => {
+                                next.launcher_hotkey.clear();
+                                this.dialogs.launcher_hotkey_input.update(cx, |i, cx| i.set_text("", cx));
+                            }
+                        }
+                        this.state.update_settings(next);
+                        this.dialogs.status_note = Some(i18n::strings().note_hotkeys_saved.to_owned());
+                        cx.notify();
+                    }),
+                )),
+        )
+}
+
+fn render_launcher_presets(cx: &mut gpui::Context<MainWindow>) -> gpui::Div {
+    let s = i18n::strings();
+    let pills = LAUNCHER_HOTKEY_PRESETS.iter().enumerate().fold(
+        div().flex().flex_wrap().gap(px(5.0)),
+        |d, (ix, &preset)| {
+            d.child(pill_toggle(
+                format!("hk-preset-{ix}"),
+                preset,
+                false,
+                cx.listener(move |this, _, _, cx| {
+                    if let Some(chord) = Chord::parse(preset) {
+                        apply_recorded_hotkey(this, HotkeyTarget::QuickLauncher, &chord, cx);
+                    }
+                }),
+            ))
+        },
+    );
+    div()
+        .pt(px(2.0))
+        .flex()
+        .flex_col()
+        .gap(px(5.0))
+        .child(div().text_size(px(11.0)).text_color(theme::text_muted()).child(s.lbl_launcher_presets))
+        .child(pills)
+}
+
 fn render_tab_hotkeys(
+    state: &Arc<AppState>,
     inputs: &DialogInputs,
     cx: &mut gpui::Context<MainWindow>,
 ) -> AnyElement {
     let s = i18n::strings();
+    let hk_status = state.hotkey_status();
+    let card = section_card(s.sec_hotkeys)
+        .child(div().text_size(px(11.5)).text_color(theme::text_muted()).child(s.hint_hotkeys))
+        .child(render_hotkey_row(
+            "hk-main",
+            HotkeyTarget::MainWindow,
+            s.lbl_main_window,
+            inputs.main_hotkey_input.clone(),
+            &hk_status.main,
+            inputs.recording_hotkey,
+            cx,
+        ))
+        .child(render_hotkey_row(
+            "hk-launcher",
+            HotkeyTarget::QuickLauncher,
+            s.lbl_quick_launcher,
+            inputs.launcher_hotkey_input.clone(),
+            &hk_status.launcher,
+            inputs.recording_hotkey,
+            cx,
+        ))
+        .child(render_launcher_presets(cx))
+        .child(
+            div()
+                .pt(px(4.0))
+                .flex()
+                .flex_wrap()
+                .items_center()
+                .gap(px(8.0))
+                .child(action_button("apply-hotkeys", s.btn_apply, true, cx.listener(|this, _, _, cx| {
+                    apply_hotkeys_from_inputs(this, cx);
+                })))
+                .child(action_button("reset-hotkeys", s.btn_reset_defaults, false, cx.listener(|this, _, _, cx| {
+                    stop_hotkey_recording(this, false);
+                    let mut next = this.state.settings.read().clone();
+                    "ctrl-alt-f".clone_into(&mut next.main_hotkey);
+                    "alt-space".clone_into(&mut next.launcher_hotkey);
+                    this.dialogs.main_hotkey_input.update(cx, |i, cx| i.set_text("Ctrl+Alt+F", cx));
+                    this.dialogs.launcher_hotkey_input.update(cx, |i, cx| i.set_text("Alt+Space", cx));
+                    this.state.update_settings(next);
+                    this.dialogs.status_note = Some(i18n::strings().note_hotkeys_saved.to_owned());
+                    cx.notify();
+                })))
+                .child(action_button("test-launcher", s.btn_test_launcher, false, cx.listener(|this, _, _, _| {
+                    let _ = this.state.ui_tx.send(UiEvent::ToggleLauncher);
+                }))),
+        )
+        .when_some(inputs.status_note.as_ref(), |d, note| {
+            d.child(div().pt(px(2.0)).text_size(px(11.5)).text_color(theme::accent()).child(note.clone()))
+        });
+
     div()
         .flex()
         .flex_col()
         .gap(px(12.0))
-        .child(
-            section_card(s.sec_hotkeys)
-                .child(
-                    div()
-                        .flex()
-                        .flex_wrap()
-                        .items_center()
-                        .gap(px(10.0))
-                        .child(div().w(px(110.0)).text_size(px(12.0)).child(s.lbl_main_window))
-                        .child(input_box(inputs.main_hotkey_input.clone(), 160.0))
-                        .child(div().w(px(110.0)).text_size(px(12.0)).child(s.lbl_quick_launcher))
-                        .child(input_box(inputs.launcher_hotkey_input.clone(), 160.0))
-                        .child(action_button("apply-hotkeys", s.btn_apply, true, cx.listener(|this, _, _, cx| {
-                            let s = i18n::strings();
-                            let main_hk = this.dialogs.main_hotkey_input.read(cx).committed_text().trim().to_owned();
-                            let launch_hk = this.dialogs.launcher_hotkey_input.read(cx).committed_text().trim().to_owned();
-                            if (!main_hk.is_empty() && Chord::parse(&main_hk).is_none())
-                                || (!launch_hk.is_empty() && Chord::parse(&launch_hk).is_none())
-                            {
-                                this.dialogs.status_note = Some(s.note_invalid_hotkey.to_owned());
-                                cx.notify();
-                                return;
-                            }
-                            let mut next = this.state.settings.read().clone();
-                            next.main_hotkey = main_hk;
-                            next.launcher_hotkey = launch_hk;
-                            this.state.update_settings(next);
-                            this.dialogs.status_note = Some(s.note_hotkeys_saved.to_owned());
-                            cx.notify();
-                        }))),
-                )
-                .when_some(inputs.status_note.as_ref(), |d, note| {
-                    d.child(div().pt(px(2.0)).text_size(px(11.5)).text_color(theme::accent()).child(note.clone()))
-                }),
-        )
+        .child(card)
         .child(
             section_card(s.sec_shortcut_ref).child(
                 div()

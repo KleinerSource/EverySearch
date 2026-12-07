@@ -18,6 +18,7 @@ use everysearch_engine::{
     NameMatch, OrPrecedence, QueryModifiers, RealFs, ResultSet, SortSpec, content, pdf_text,
 };
 use everysearch_indexd::client::ServiceJournal;
+use everysearch_platform::hotkey::HotkeyStatus;
 use everysearch_platform::paths;
 use everysearch_platform::windows::drives::{
     VolumeInfo, VolumeKind, discover_all_volumes, is_network_path, is_root_reachable,
@@ -51,6 +52,8 @@ pub(crate) enum UiEvent {
     ShowMainWithQuery(String),
     ToggleLauncher,
     OpenSettings,
+    HotkeysChanged,
+    SetHotkeysSuspended(bool),
     RebuildIndex,
     IconReady,
     PreviewReady,
@@ -118,6 +121,22 @@ pub(crate) struct CombinedIndexStatus {
     pub(crate) network_offline: usize,
 }
 
+/// Live registration states for both global hotkeys.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct HotkeyStatusPair {
+    pub(crate) main: HotkeyStatus,
+    pub(crate) launcher: HotkeyStatus,
+}
+
+impl Default for HotkeyStatusPair {
+    fn default() -> Self {
+        Self {
+            main: HotkeyStatus::Disabled,
+            launcher: HotkeyStatus::Disabled,
+        }
+    }
+}
+
 /// Per-network-root status snapshot rendered in Settings.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) struct NetworkVolumeState {
@@ -179,6 +198,7 @@ pub(crate) struct AppState {
     dir_size_tx: flume::Sender<PathBuf>,
     update_status: RwLock<UpdateStatus>,
     update_busy: AtomicBool,
+    hotkey_status: RwLock<HotkeyStatusPair>,
 }
 
 impl AppState {
@@ -220,6 +240,7 @@ impl AppState {
             dir_size_tx,
             update_status: RwLock::new(UpdateStatus::Idle),
             update_busy: AtomicBool::new(false),
+            hotkey_status: RwLock::new(HotkeyStatusPair::default()),
         });
 
         spawn_icon_worker(&state, icon_rx);
@@ -617,7 +638,7 @@ impl AppState {
 
     /// Saves updated settings to disk and hot-reloads affected local / network index services.
     pub(crate) fn update_settings(self: &Arc<Self>, next: Settings) {
-        let (reload_local, reload_net, saved) = {
+        let (reload_local, reload_net, reload_hotkeys, saved) = {
             let mut cur = self.settings.write();
             let excl_changed = cur.enable_exclusions != next.enable_exclusions
                 || cur.exclusions != next.exclusions
@@ -628,9 +649,11 @@ impl AppState {
                 || cur.network_volumes != next.network_volumes
                 || cur.disabled_network_volumes != next.disabled_network_volumes
                 || excl_changed;
+            let hotkeys_changed = cur.main_hotkey != next.main_hotkey
+                || cur.launcher_hotkey != next.launcher_hotkey;
             *cur = next;
             cur.save_default();
-            (local_changed, net_changed, cur.clone())
+            (local_changed, net_changed, hotkeys_changed, cur.clone())
         };
         if reload_local {
             let fresh = Self::start_local_index(&saved, &self.ui_tx);
@@ -641,6 +664,19 @@ impl AppState {
         if reload_net {
             self.reconcile_network_indexes(false);
         }
+        if reload_hotkeys {
+            let _ = self.ui_tx.send(UiEvent::HotkeysChanged);
+        }
+    }
+
+    /// Returns the current Windows registration status for both global hotkeys.
+    pub(crate) fn hotkey_status(&self) -> HotkeyStatusPair {
+        self.hotkey_status.read().clone()
+    }
+
+    /// Updates cached Windows registration status for both global hotkeys.
+    pub(crate) fn set_hotkey_status(&self, main: HotkeyStatus, launcher: HotkeyStatus) {
+        *self.hotkey_status.write() = HotkeyStatusPair { main, launcher };
     }
 
     /// Saves `filters` store to disk.

@@ -12,11 +12,11 @@ mod windows;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
-use everysearch_platform::hotkey::{Chord, HotkeyTarget};
+use everysearch_platform::hotkey::{Chord, HotkeyStatus, HotkeyTarget};
 use everysearch_platform::ipc::IpcRequest;
 use everysearch_platform::paths;
 use everysearch_platform::tray::TrayCommand;
-use everysearch_platform::windows::hotkey::{HotkeyConfig, register};
+use everysearch_platform::windows::hotkey::{HotkeyConfig, Registration, register};
 use everysearch_platform::windows::ipc_pipe::send_request;
 use everysearch_platform::windows::shell::launch_elevated_indexd;
 use everysearch_platform::windows::tray::{install as install_tray, set_visible as set_tray_visible};
@@ -104,21 +104,9 @@ pub fn run(initial_query: Option<String>) {
                     });
             }
 
-            let main_chord = Chord::parse(&initial_settings.main_hotkey);
-            let launcher_chord = Chord::parse(&initial_settings.launcher_hotkey);
             let (hk_tx, hk_rx) = flume::unbounded::<HotkeyTarget>();
-            let hotkey_guard = register(
-                HotkeyConfig {
-                    main_window: main_chord.as_ref(),
-                    quick_launcher: launcher_chord.as_ref(),
-                },
-                hk_tx,
-            )
-            .map_err(|err| {
-                log::warn!("global hotkey registration partial/failed: {err}");
-                err
-            })
-            .ok();
+            let mut hotkey_guard: Option<Registration> = None;
+            apply_global_hotkeys(&state, &hk_tx, &mut hotkey_guard);
 
             {
                 let tx = ui_tx;
@@ -143,25 +131,97 @@ pub fn run(initial_query: Option<String>) {
 
             cx.spawn(async move |cx| {
                 let _ipc_keepalive = ipc_guard;
-                let _hk_keepalive = hotkey_guard;
+                let mut hotkey_guard = hotkey_guard;
                 while let Ok(ev) = ui_rx.recv_async().await {
                     let should_quit = ev == UiEvent::Quit;
-                    cx.update(|cx| {
-                        handle_ui_event(
-                            ev,
+                    cx.update(|cx| match ev {
+                        UiEvent::HotkeysChanged => {
+                            apply_global_hotkeys(&state, &hk_tx, &mut hotkey_guard);
+                            if let Some(h) = &main_handle {
+                                let _ = h.update(cx, |_, _, cx| cx.notify());
+                            }
+                        }
+                        UiEvent::SetHotkeysSuspended(true) => {
+                            hotkey_guard = None;
+                        }
+                        UiEvent::SetHotkeysSuspended(false) => {
+                            apply_global_hotkeys(&state, &hk_tx, &mut hotkey_guard);
+                            if let Some(h) = &main_handle {
+                                let _ = h.update(cx, |_, _, cx| cx.notify());
+                            }
+                        }
+                        other => handle_ui_event(
+                            other,
                             &state,
                             &mut main_handle,
                             &mut launcher_handle,
                             cx,
-                        );
+                        ),
                     });
                     if should_quit {
+                        drop(hotkey_guard.take());
                         break;
                     }
                 }
             })
             .detach();
         });
+}
+
+fn parse_slot_chord(raw: &str) -> Result<Option<Chord>, HotkeyStatus> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return Ok(None);
+    }
+    let Some(chord) = Chord::parse(trimmed) else {
+        return Err(HotkeyStatus::Invalid);
+    };
+    if !chord.is_safe_global() {
+        return Err(HotkeyStatus::Invalid);
+    }
+    Ok(Some(chord))
+}
+
+fn apply_global_hotkeys(
+    state: &Arc<AppState>,
+    hk_tx: &flume::Sender<HotkeyTarget>,
+    guard: &mut Option<Registration>,
+) {
+    // Drop existing Registrations first so Windows finishes UnregisterHotKey before rebinding.
+    *guard = None;
+    let settings = state.settings.read().clone();
+    let main_parsed = parse_slot_chord(&settings.main_hotkey);
+    let mut launcher_parsed = parse_slot_chord(&settings.launcher_hotkey);
+    if let (Ok(Some(m)), Ok(Some(l))) = (&main_parsed, &launcher_parsed)
+        && m.canonical() == l.canonical()
+    {
+        launcher_parsed = Err(HotkeyStatus::Conflict);
+    }
+
+    let outcome = register(
+        HotkeyConfig {
+            main_window: main_parsed.as_ref().ok().and_then(Option::as_ref),
+            quick_launcher: launcher_parsed.as_ref().ok().and_then(Option::as_ref),
+        },
+        hk_tx.clone(),
+    );
+    *guard = outcome.registration;
+    let main_st = match main_parsed {
+        Err(st) => st,
+        Ok(_) => outcome.main,
+    };
+    let launcher_st = match launcher_parsed {
+        Err(st) => st,
+        Ok(_) => outcome.quick_launcher,
+    };
+    if matches!(
+        (&main_st, &launcher_st),
+        (HotkeyStatus::Conflict | HotkeyStatus::Failed(_), _)
+            | (_, HotkeyStatus::Conflict | HotkeyStatus::Failed(_))
+    ) {
+        log::warn!("global hotkey registration status: main={main_st:?}, launcher={launcher_st:?}");
+    }
+    state.set_hotkey_status(main_st, launcher_st);
 }
 
 fn handle_ui_event(
@@ -223,6 +283,7 @@ fn handle_ui_event(
                 let _ = h.update(cx, |_, _, cx| cx.notify());
             }
         }
+        UiEvent::HotkeysChanged | UiEvent::SetHotkeysSuspended(_) => {}
         UiEvent::Quit => {
             set_tray_visible(false);
             cx.quit();
@@ -317,6 +378,7 @@ fn open_launcher_window(
         },
         move |window, cx| {
             let entity = cx.new(|cx| QuickLauncher::new(state, window, cx));
+            window.activate_window();
             entity.update(cx, |ql, cx| ql.focus_input(window, cx));
             entity
         },

@@ -90,6 +90,7 @@ const fn for_lang(lang: ResolvedLang) -> &'static Strings {
 pub(crate) struct Strings {
     // Main window
     pub search_placeholder: &'static str,
+    pub btn_launcher: &'static str,
     pub btn_preview: &'static str,
     pub btn_filters: &'static str,
     pub btn_settings: &'static str,
@@ -196,10 +197,22 @@ pub(crate) struct Strings {
     pub lang_zh_cn: &'static str,
 
     pub sec_hotkeys: &'static str,
+    pub hint_hotkeys: &'static str,
     pub lbl_main_window: &'static str,
     pub lbl_quick_launcher: &'static str,
+    pub lbl_launcher_presets: &'static str,
     pub btn_apply: &'static str,
+    pub btn_record: &'static str,
+    pub btn_recording: &'static str,
+    pub btn_clear_hotkey: &'static str,
+    pub btn_reset_defaults: &'static str,
+    pub btn_test_launcher: &'static str,
+    pub hk_status_disabled: &'static str,
+    pub hk_status_conflict: &'static str,
+    pub hk_status_invalid: &'static str,
     pub note_invalid_hotkey: &'static str,
+    pub note_hotkey_need_mod: &'static str,
+    pub note_hotkey_duplicate: &'static str,
     pub note_hotkeys_saved: &'static str,
 
     pub sec_service: &'static str,
@@ -246,6 +259,7 @@ pub(crate) struct Strings {
 
 const EN: Strings = Strings {
     search_placeholder: "Search files & folders… (* ? | ! regex: ext: size: dm: content: py:)",
+    btn_launcher: "Launcher",
     btn_preview: "Preview",
     btn_filters: "Filters",
     btn_settings: "Settings",
@@ -344,11 +358,23 @@ const EN: Strings = Strings {
     lang_zh_cn: "简体中文",
 
     sec_hotkeys: "Global Hotkeys",
+    hint_hotkeys: "Press global hotkeys from any app to toggle EverySearch. Supports Alt+Space, Ctrl+Alt+F, or click Record.",
     lbl_main_window: "Main Window:",
-    lbl_quick_launcher: "Quick Launcher:",
+    lbl_quick_launcher: "Floating Quick Launcher:",
+    lbl_launcher_presets: "Quick Launcher presets:",
     btn_apply: "Apply",
-    note_invalid_hotkey: "Invalid hotkey syntax (example: ctrl-alt-f, alt-space)",
-    note_hotkeys_saved: "Hotkeys saved (re-applied on next launch or restart).",
+    btn_record: "Record",
+    btn_recording: "Press keys… (Esc)",
+    btn_clear_hotkey: "Disable",
+    btn_reset_defaults: "Reset Defaults",
+    btn_test_launcher: "Open Floating Box",
+    hk_status_disabled: "Disabled",
+    hk_status_conflict: "Conflict (taken by another app)",
+    hk_status_invalid: "Invalid hotkey",
+    note_invalid_hotkey: "Invalid hotkey syntax (e.g. Alt+Space, Ctrl+Alt+F, Ctrl+Shift+Space).",
+    note_hotkey_need_mod: "Include Ctrl, Alt, or Win modifier (or use F1–F24).",
+    note_hotkey_duplicate: "Main Window and Quick Launcher cannot use the same hotkey.",
+    note_hotkeys_saved: "Hotkeys updated and applied immediately.",
 
     sec_service: "NTFS / ReFS MFT Service (EverySearchIndex)",
     svc_not_installed: "Not installed (using folder watch fallback)",
@@ -392,6 +418,7 @@ const EN: Strings = Strings {
 
 const ZH_CN: Strings = Strings {
     search_placeholder: "搜索文件与文件夹…（支持 * ? | ! regex: ext: size: dm: content: py:）",
+    btn_launcher: "悬浮框",
     btn_preview: "预览",
     btn_filters: "过滤器",
     btn_settings: "设置",
@@ -490,11 +517,23 @@ const ZH_CN: Strings = Strings {
     lang_zh_cn: "简体中文",
 
     sec_hotkeys: "全局快捷键",
+    hint_hotkeys: "在任意应用中按下全局快捷键即可唤出窗口。支持 Alt+Space / alt-space 格式，或直接点击“录制按键”。",
     lbl_main_window: "主窗口：",
-    lbl_quick_launcher: "快速启动器：",
+    lbl_quick_launcher: "悬浮搜索框（快速启动器）：",
+    lbl_launcher_presets: "悬浮框常用预设：",
     btn_apply: "应用",
-    note_invalid_hotkey: "快捷键语法无效（示例：ctrl-alt-f、alt-space）",
-    note_hotkeys_saved: "快捷键已保存（重启或下次启动时生效）。",
+    btn_record: "录制按键",
+    btn_recording: "请按键… (Esc取消)",
+    btn_clear_hotkey: "禁用",
+    btn_reset_defaults: "恢复默认",
+    btn_test_launcher: "测试打开悬浮框",
+    hk_status_disabled: "未启用",
+    hk_status_conflict: "已被其他程序占用，请更换",
+    hk_status_invalid: "格式无效",
+    note_invalid_hotkey: "快捷键格式无效（示例：Alt+Space、Ctrl+Alt+F、Ctrl+Shift+Space）",
+    note_hotkey_need_mod: "全局快捷键需包含 Ctrl / Alt / Win 修饰键，或使用 F1–F24。",
+    note_hotkey_duplicate: "主窗口与悬浮搜索框不能使用相同的快捷键。",
+    note_hotkeys_saved: "快捷键已实时生效。",
 
     sec_service: "NTFS / ReFS MFT 后台服务 (EverySearchIndex)",
     svc_not_installed: "未安装（当前使用目录监听回退模式）",
@@ -713,6 +752,13 @@ pub(crate) fn fmt_list_count(count: usize) -> String {
             }
         }
         ResolvedLang::ZhCn => format!("{count} 项"),
+    }
+}
+
+pub(crate) fn fmt_hk_active(label: &str) -> String {
+    match active() {
+        ResolvedLang::En => format!("Active ({label})"),
+        ResolvedLang::ZhCn => format!("已生效 ({label})"),
     }
 }
 
