@@ -1,0 +1,5 @@
+[target.'cfg(all(windows, target_env = "msvc"))']
+rustflags = ["-C", "target-feature=+crt-static"]
+
+[alias]
+lint = "clippy --workspace --all-targets -- -D warnings"

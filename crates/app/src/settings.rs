@@ -1,0 +1,131 @@
+//! Persistent application settings stored in `%APPDATA%\EverySearch\settings.json`.
+
+use std::fs;
+use std::path::{Path, PathBuf};
+
+use everysearch_platform::paths;
+use everysearch_ui::theme::ThemeMode;
+use serde::{Deserialize, Serialize};
+
+/// Saved column widths (in logical pixels) for the Classic Main Window result table.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub(crate) struct ColumnWidths {
+    /// Name column width.
+    pub(crate) name: f32,
+    /// Path column width.
+    pub(crate) path: f32,
+    /// Extension column width.
+    pub(crate) extension: f32,
+    /// Size column width.
+    pub(crate) size: f32,
+    /// Date Modified column width.
+    pub(crate) date_modified: f32,
+}
+
+impl Default for ColumnWidths {
+    fn default() -> Self {
+        Self {
+            name: 260.0,
+            path: 360.0,
+            extension: 76.0,
+            size: 100.0,
+            date_modified: 148.0,
+        }
+    }
+}
+
+/// Persistent user preferences for EverySearch.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+#[expect(clippy::struct_excessive_bools, reason = "independent user toggles")]
+pub(crate) struct Settings {
+    /// Indexed volume roots (defaults to all fixed local drives discovered at first launch).
+    pub(crate) volumes: Vec<PathBuf>,
+    /// Folder paths whose contents are excluded from indexing.
+    pub(crate) exclusions: Vec<PathBuf>,
+    /// Skip common build/package cache directories (`node_modules`, `target`, `.git`, etc.).
+    pub(crate) skip_build_dirs: bool,
+    /// Show hidden/system files in default query results.
+    pub(crate) show_hidden: bool,
+    /// Show collapsible right-side Preview Pane in Classic Main Window.
+    pub(crate) show_preview: bool,
+    /// Compute and display folder sizes using index tree / async child scan.
+    pub(crate) show_folder_sizes: bool,
+    /// Closing the Classic Main Window minimizes it to the notification area tray.
+    pub(crate) minimize_to_tray: bool,
+    /// UI color theme.
+    pub(crate) theme: ThemeMode,
+    /// Automatically check GitHub Releases for updates every 24h.
+    pub(crate) auto_check_updates: bool,
+    /// Unix timestamp (seconds) of the last update check.
+    pub(crate) last_update_check_secs: u64,
+    /// Global hotkey chord to toggle/activate Classic Main Window.
+    pub(crate) main_hotkey: String,
+    /// Global hotkey chord to toggle/activate Quick Launcher.
+    pub(crate) launcher_hotkey: String,
+    /// Result table column widths.
+    pub(crate) columns: ColumnWidths,
+}
+
+impl Default for Settings {
+    fn default() -> Self {
+        Self {
+            volumes: everysearch_platform::windows::icons::discover_fixed_volumes(),
+            exclusions: Vec::new(),
+            skip_build_dirs: true,
+            show_hidden: false,
+            show_preview: false,
+            show_folder_sizes: true,
+            minimize_to_tray: true,
+            theme: ThemeMode::System,
+            auto_check_updates: true,
+            last_update_check_secs: 0,
+            main_hotkey: "ctrl-alt-f".to_owned(),
+            launcher_hotkey: "alt-space".to_owned(),
+            columns: ColumnWidths::default(),
+        }
+    }
+}
+
+impl Settings {
+    /// Loads settings from `path`, returning defaults when missing or malformed.
+    pub(crate) fn load_from(path: &Path) -> Self {
+        let Ok(raw) = fs::read_to_string(path) else {
+            return Self::default();
+        };
+        let mut parsed: Self = serde_json::from_str(&raw).unwrap_or_default();
+        if parsed.volumes.is_empty() {
+            parsed.volumes = everysearch_platform::windows::icons::discover_fixed_volumes();
+        }
+        parsed
+    }
+
+    /// Loads settings from the platform settings path.
+    pub(crate) fn load_default() -> Self {
+        paths::settings_file().map_or_else(Self::default, |p| Self::load_from(&p))
+    }
+
+    /// Saves settings atomically to `path`.
+    pub(crate) fn save_to(&self, path: &Path) {
+        let Some(parent) = path.parent() else {
+            return;
+        };
+        if let Err(err) = fs::create_dir_all(parent) {
+            log::warn!("failed creating settings dir {}: {err}", parent.display());
+            return;
+        }
+        if let Ok(json) = serde_json::to_string_pretty(self)
+            && let Err(err) = fs::write(path, json)
+        {
+            log::warn!("failed saving settings {}: {err}", path.display());
+        }
+    }
+
+    /// Saves settings to the default platform settings path.
+    pub(crate) fn save_default(&self) {
+        if let Some(path) = paths::settings_file() {
+            self.save_to(&path);
+        }
+    }
+}

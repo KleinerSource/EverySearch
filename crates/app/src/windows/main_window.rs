@@ -1,0 +1,835 @@
+//! Classic Everything-style Main Window: search bar, modifier pills, filter & bookmark bars,
+//! virtualized multi-column result table, collapsible preview pane, status bar, and modal dialogs.
+
+use std::ops::Range;
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::time::Instant;
+
+use everysearch_engine::{
+    BookmarkDef, OrPrecedence, ParsedQuery, QueryModifiers, ResolvedItem, ResultSet, SortColumn,
+    SortOrder, SortSpec,
+};
+use everysearch_platform::windows::drag_drop::{copy_files_to_clipboard, copy_text_to_clipboard};
+use everysearch_platform::windows::menu::show_shell_context_menu;
+use everysearch_platform::windows::shell::{
+    delete_items, open_item, open_terminal, reveal_in_explorer, show_properties,
+};
+use everysearch_ui::components::{action_button, pill_toggle, status_pill};
+use everysearch_ui::text_input::{InputEvent, TextInput};
+use everysearch_ui::theme::{self, ThemeMode, UiFont as _, apply_mode};
+use gpui::{
+    App, Context, Entity, FocusHandle, Focusable, KeyBinding, Render, ScrollStrategy, Styled as _,
+    Subscription, UniformListScrollHandle, Window, actions, div, prelude::*, px, uniform_list,
+};
+
+use crate::build_info;
+use crate::settings::ColumnWidths;
+use crate::state::{AppState, extract_content_needle};
+use crate::update::UpdateStatus;
+use crate::windows::dialogs::{
+    ActiveDialog, DialogInputs, render_filter_manager_modal, render_settings_modal,
+};
+use crate::windows::preview_pane::render_preview_pane;
+use crate::windows::result_table::{RowCallbacks, render_header, render_rows};
+
+actions!(
+    main_window,
+    [
+        /// Focuses the main search box.
+        FocusSearch,
+        /// Moves table cursor up.
+        RowUp,
+        /// Moves table cursor down.
+        RowDown,
+        /// Pages table cursor up.
+        RowPageUp,
+        /// Pages table cursor down.
+        RowPageDown,
+        /// Jumps to first row.
+        RowHome,
+        /// Jumps to last row.
+        RowEnd,
+        /// Opens the selected row.
+        OpenSelected,
+        /// Reveals selected item in File Explorer.
+        RevealSelected,
+        /// Copies selected full path(s) as text.
+        CopyPaths,
+        /// Copies selected file(s) as CF_HDROP to clipboard.
+        CopyFiles,
+        /// Moves selected item to Recycle Bin.
+        TrashSelected,
+        /// Permanently deletes selected item.
+        DeletePermanentSelected,
+        /// Shows Windows Properties dialog.
+        PropertiesSelected,
+        /// Triggers an index rebuild (F5).
+        RebuildNow,
+    ]
+);
+
+const CONTEXT: &str = "MainWindow";
+
+/// Registers keyboard shortcuts for [`MainWindow`].
+pub(crate) fn bind_keys(cx: &mut App) {
+    let ctx = Some(CONTEXT);
+    cx.bind_keys([
+        KeyBinding::new("ctrl-f", FocusSearch, ctx),
+        KeyBinding::new("ctrl-l", FocusSearch, ctx),
+        KeyBinding::new("up", RowUp, ctx),
+        KeyBinding::new("down", RowDown, ctx),
+        KeyBinding::new("pageup", RowPageUp, ctx),
+        KeyBinding::new("pagedown", RowPageDown, ctx),
+        KeyBinding::new("home", RowHome, ctx),
+        KeyBinding::new("end", RowEnd, ctx),
+        KeyBinding::new("enter", OpenSelected, ctx),
+        KeyBinding::new("ctrl-enter", RevealSelected, ctx),
+        KeyBinding::new("ctrl-c", CopyPaths, ctx),
+        KeyBinding::new("ctrl-shift-c", CopyFiles, ctx),
+        KeyBinding::new("delete", TrashSelected, ctx),
+        KeyBinding::new("shift-delete", DeletePermanentSelected, ctx),
+        KeyBinding::new("alt-enter", PropertiesSelected, ctx),
+        KeyBinding::new("f5", RebuildNow, ctx),
+    ]);
+}
+
+/// Classic Everything Main Window view entity.
+pub(crate) struct MainWindow {
+    pub(crate) state: Arc<AppState>,
+    search_input: Entity<TextInput>,
+    focus_handle: FocusHandle,
+    table_focus: FocusHandle,
+    scroll: UniformListScrollHandle,
+    results: ResultSet,
+    parsed_query: Option<ParsedQuery>,
+    last_elapsed_ms: f64,
+    modifiers: QueryModifiers,
+    sort: SortSpec,
+    pub(crate) active_filter_id: String,
+    selected_row: Option<usize>,
+    selected_item: Option<ResolvedItem>,
+    pub(crate) active_dialog: ActiveDialog,
+    pub(crate) dialogs: DialogInputs,
+    search_gen: Arc<AtomicU64>,
+    cancel_search: Arc<AtomicBool>,
+    _subs: Vec<Subscription>,
+}
+
+impl MainWindow {
+    pub(crate) fn new(
+        state: Arc<AppState>,
+        initial_query: Option<String>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> Self {
+        let settings = state.settings.read().clone();
+        let search_input = cx.new(|cx| {
+            let mut inp = TextInput::new(
+                "Search files & folders… (* ? | ! regex: ext: size: dm: content: py:)",
+                cx,
+            );
+            if let Some(q) = &initial_query {
+                inp.set_text(q.clone(), cx);
+            }
+            inp
+        });
+        search_input.update(cx, |i, cx| i.focus(window, cx));
+        let dialogs = DialogInputs::new(cx, &settings);
+
+        let sub_input = cx.subscribe(&search_input, |this, _, ev: &InputEvent, cx| match ev {
+            InputEvent::Changed => {
+                this.refresh_search(cx);
+            }
+            InputEvent::Confirm => {
+                if let Some(item) = &this.selected_item {
+                    open_item(&item.path);
+                    this.state.record_open(&item.path, item.is_dir);
+                }
+            }
+            InputEvent::Cancel => {
+                if this.active_dialog != ActiveDialog::None {
+                    this.active_dialog = ActiveDialog::None;
+                    cx.notify();
+                }
+            }
+        });
+
+        let mut win = Self {
+            state,
+            search_input,
+            focus_handle: cx.focus_handle(),
+            table_focus: cx.focus_handle(),
+            scroll: UniformListScrollHandle::new(),
+            results: ResultSet::default(),
+            parsed_query: None,
+            last_elapsed_ms: 0.0,
+            modifiers: QueryModifiers::default(),
+            sort: SortSpec::default(),
+            active_filter_id: "all".to_owned(),
+            selected_row: None,
+            selected_item: None,
+            active_dialog: ActiveDialog::None,
+            dialogs,
+            search_gen: Arc::new(AtomicU64::new(0)),
+            cancel_search: Arc::new(AtomicBool::new(false)),
+            _subs: vec![sub_input],
+        };
+        win.refresh_search(cx);
+        win
+    }
+
+    pub(crate) fn set_query(&mut self, query: &str, window: &mut Window, cx: &mut Context<Self>) {
+        self.search_input
+            .update(cx, |inp, cx| inp.set_text(query.to_owned(), cx));
+        self.search_input.update(cx, |inp, cx| inp.focus(window, cx));
+        self.refresh_search(cx);
+    }
+
+    pub(crate) fn focus_search(&self, window: &mut Window, cx: &mut App) {
+        let fh = self.search_input.focus_handle(cx);
+        fh.focus(window, cx);
+    }
+
+    pub(crate) fn apply_bookmark(&mut self, bm: &BookmarkDef, cx: &mut Context<Self>) {
+        self.active_filter_id.clone_from(&bm.filter_id);
+        self.sort = bm.sort;
+        self.search_input
+            .update(cx, |inp, cx| inp.set_text(bm.query.clone(), cx));
+        self.refresh_search(cx);
+    }
+
+    pub(crate) fn set_theme(&mut self, mode: ThemeMode, cx: &mut Context<Self>) {
+        let mut next = self.state.settings.read().clone();
+        next.theme = mode;
+        self.state.update_settings(next);
+        apply_mode(mode, false);
+        cx.notify();
+    }
+
+    pub(crate) fn refresh_search(&mut self, cx: &mut Context<Self>) {
+        self.cancel_search.store(true, Ordering::Relaxed);
+        let cancel = Arc::new(AtomicBool::new(false));
+        self.cancel_search = Arc::clone(&cancel);
+        let seq = self.search_gen.fetch_add(1, Ordering::Relaxed) + 1;
+
+        let raw_query = self.search_input.read(cx).committed_text();
+        let (effective_query, effective_mods, macros) = {
+            let store = self.state.filters.read();
+            let macros = store.macro_map();
+            if let Some(flt) = store.by_id(&self.active_filter_id)
+                && !flt.query.trim().is_empty()
+            {
+                let combined = if raw_query.trim().is_empty() {
+                    flt.query.clone()
+                } else {
+                    format!("({}) ({})", flt.query, raw_query)
+                };
+                (combined, flt.apply_modifiers(self.modifiers), macros)
+            } else {
+                (raw_query, self.modifiers, macros)
+            }
+        };
+        let show_hidden = self.state.settings.read().show_hidden;
+        let sort = self.sort;
+        let clock = AppState::clock_now();
+        let parsed = ParsedQuery::parse(
+            &effective_query,
+            clock,
+            effective_mods,
+            OrPrecedence::OrTighter,
+            &macros,
+        );
+        self.parsed_query = Some(parsed);
+
+        let state = Arc::clone(&self.state);
+        let gen_counter = Arc::clone(&self.search_gen);
+        cx.spawn(async move |this, cx| {
+            let (res, elapsed_ms) = cx
+                .background_executor()
+                .spawn(async move {
+                    let started = Instant::now();
+                    let res = state
+                        .index
+                        .search_all(
+                            &effective_query,
+                            clock,
+                            effective_mods,
+                            OrPrecedence::OrTighter,
+                            &macros,
+                            sort,
+                            show_hidden,
+                            &cancel,
+                        )
+                        .unwrap_or_default();
+                    let ms = started.elapsed().as_secs_f64() * 1000.0;
+                    (res, ms)
+                })
+                .await;
+            if gen_counter.load(Ordering::Relaxed) != seq {
+                return;
+            }
+            let _ = this.update(cx, |win, cx| {
+                win.results = res;
+                win.last_elapsed_ms = elapsed_ms;
+                if win.results.is_empty() {
+                    win.selected_row = None;
+                    win.selected_item = None;
+                } else {
+                    let keep = win
+                        .selected_row
+                        .filter(|&r| r < win.results.len())
+                        .or(Some(0));
+                    win.selected_row = keep;
+                    if let Some(r) = keep {
+                        let snap = win.state.index.snapshot_index();
+                        win.selected_item = win.results.resolve_row(snap.as_deref(), r);
+                        if win.state.settings.read().show_preview
+                            && let Some(item) = &win.selected_item
+                        {
+                            let raw = win.search_input.read(cx).committed_text();
+                            win.state.request_preview(
+                                item.path.clone(),
+                                item.is_dir,
+                                extract_content_needle(&raw),
+                            );
+                        }
+                    }
+                }
+                cx.notify();
+            });
+        })
+        .detach();
+    }
+
+    fn toggle_sort(&mut self, col: SortColumn, cx: &mut Context<Self>) {
+        if self.sort.column == col {
+            self.sort.order = match self.sort.order {
+                SortOrder::Asc => SortOrder::Desc,
+                SortOrder::Desc => SortOrder::Asc,
+            };
+        } else {
+            self.sort.column = col;
+            self.sort.order = match col {
+                SortColumn::Size | SortColumn::DateModified | SortColumn::Relevance => {
+                    SortOrder::Desc
+                }
+                SortColumn::Name | SortColumn::Path | SortColumn::Extension => SortOrder::Asc,
+            };
+        }
+        let snap = self.state.index.snapshot_index();
+        self.results = self.results.resort(snap.as_deref(), self.sort);
+        if let Some(row) = self.selected_row {
+            self.selected_item = self.results.resolve_row(snap.as_deref(), row);
+        }
+        cx.notify();
+    }
+
+    fn select_row(&mut self, row: usize, item: Option<ResolvedItem>, cx: &mut Context<Self>) {
+        if self.results.is_empty() {
+            return;
+        }
+        let clamped = row.min(self.results.len() - 1);
+        let item = item.or_else(|| {
+            let snap = self.state.index.snapshot_index();
+            self.results.resolve_row(snap.as_deref(), clamped)
+        });
+        self.selected_row = Some(clamped);
+        self.selected_item.clone_from(&item);
+        self.scroll.scroll_to_item(clamped, ScrollStrategy::Nearest);
+
+        if self.state.settings.read().show_preview
+            && let Some(it) = item
+        {
+            let raw = self.search_input.read(cx).committed_text();
+            self.state
+                .request_preview(it.path, it.is_dir, extract_content_needle(&raw));
+        }
+        cx.notify();
+    }
+
+    fn move_selection(&mut self, delta: isize, window: &mut Window, cx: &mut Context<Self>) {
+        if self.results.is_empty() {
+            return;
+        }
+        let cur = self.selected_row.unwrap_or(0);
+        let max_row = self.results.len() - 1;
+        let next = if delta < 0 {
+            cur.saturating_sub(delta.unsigned_abs())
+        } else {
+            cur.saturating_add(delta.unsigned_abs()).min(max_row)
+        };
+        self.table_focus.focus(window, cx);
+        self.select_row(next, None, cx);
+    }
+
+    fn on_focus_search(&mut self, _: &FocusSearch, window: &mut Window, cx: &mut Context<Self>) {
+        self.search_input.update(cx, |i, cx| {
+            i.focus(window, cx);
+            i.select_all_text(cx);
+        });
+    }
+
+    fn on_row_up(&mut self, _: &RowUp, window: &mut Window, cx: &mut Context<Self>) {
+        self.move_selection(-1, window, cx);
+    }
+
+    fn on_row_down(&mut self, _: &RowDown, window: &mut Window, cx: &mut Context<Self>) {
+        self.move_selection(1, window, cx);
+    }
+
+    fn on_page_up(&mut self, _: &RowPageUp, window: &mut Window, cx: &mut Context<Self>) {
+        self.move_selection(-20, window, cx);
+    }
+
+    fn on_page_down(&mut self, _: &RowPageDown, window: &mut Window, cx: &mut Context<Self>) {
+        self.move_selection(20, window, cx);
+    }
+
+    fn on_home(&mut self, _: &RowHome, window: &mut Window, cx: &mut Context<Self>) {
+        self.table_focus.focus(window, cx);
+        self.select_row(0, None, cx);
+    }
+
+    fn on_end(&mut self, _: &RowEnd, window: &mut Window, cx: &mut Context<Self>) {
+        if !self.results.is_empty() {
+            self.table_focus.focus(window, cx);
+            self.select_row(self.results.len() - 1, None, cx);
+        }
+    }
+
+    fn on_open_selected(&mut self, _: &OpenSelected, _: &mut Window, _: &mut Context<Self>) {
+        if let Some(item) = &self.selected_item {
+            open_item(&item.path);
+            self.state.record_open(&item.path, item.is_dir);
+        }
+    }
+
+    fn on_reveal_selected(&mut self, _: &RevealSelected, _: &mut Window, _: &mut Context<Self>) {
+        if let Some(item) = &self.selected_item {
+            reveal_in_explorer(&item.path);
+            self.state.record_open(&item.path, item.is_dir);
+        }
+    }
+
+    fn on_copy_paths(&mut self, _: &CopyPaths, _: &mut Window, _: &mut Context<Self>) {
+        if let Some(item) = &self.selected_item {
+            copy_text_to_clipboard(&item.path.to_string_lossy());
+        }
+    }
+
+    fn on_copy_files(&mut self, _: &CopyFiles, _: &mut Window, _: &mut Context<Self>) {
+        if let Some(item) = &self.selected_item {
+            copy_files_to_clipboard(std::slice::from_ref(&item.path), false);
+        }
+    }
+
+    fn on_trash_selected(&mut self, _: &TrashSelected, _: &mut Window, cx: &mut Context<Self>) {
+        if let Some(item) = &self.selected_item
+            && delete_items(std::slice::from_ref(&item.path), false, true)
+        {
+            self.refresh_search(cx);
+        }
+    }
+
+    fn on_delete_permanent(
+        &mut self,
+        _: &DeletePermanentSelected,
+        _: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if let Some(item) = &self.selected_item
+            && delete_items(std::slice::from_ref(&item.path), true, true)
+        {
+            self.refresh_search(cx);
+        }
+    }
+
+    fn on_props(&mut self, _: &PropertiesSelected, _: &mut Window, _: &mut Context<Self>) {
+        if let Some(item) = &self.selected_item {
+            show_properties(&item.path);
+        }
+    }
+
+    fn on_rebuild(&mut self, _: &RebuildNow, _: &mut Window, cx: &mut Context<Self>) {
+        self.state.index.rebuild();
+        self.state.clear_dir_size_cache();
+        cx.notify();
+    }
+}
+
+fn handle_row_click(
+    this: &mut MainWindow,
+    row: usize,
+    item: ResolvedItem,
+    window: &mut Window,
+    cx: &mut Context<MainWindow>,
+) {
+    this.table_focus.focus(window, cx);
+    this.select_row(row, Some(item), cx);
+}
+
+fn handle_row_double_click(
+    this: &mut MainWindow,
+    row: usize,
+    item: ResolvedItem,
+    _: &mut Window,
+    cx: &mut Context<MainWindow>,
+) {
+    this.select_row(row, Some(item.clone()), cx);
+    open_item(&item.path);
+    this.state.record_open(&item.path, item.is_dir);
+}
+
+fn handle_row_right_click(
+    this: &mut MainWindow,
+    row: usize,
+    item: ResolvedItem,
+    extended: bool,
+    window: &mut Window,
+    cx: &mut Context<MainWindow>,
+) {
+    this.table_focus.focus(window, cx);
+    this.select_row(row, Some(item.clone()), cx);
+    show_shell_context_menu(vec![item.path], None, extended);
+}
+
+impl Focusable for MainWindow {
+    fn focus_handle(&self, _: &App) -> FocusHandle {
+        self.focus_handle.clone()
+    }
+}
+
+impl Render for MainWindow {
+    #[expect(
+        clippy::too_many_lines,
+        reason = "main window layout reads best cleanly in one top-to-bottom render method"
+    )]
+    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        let settings = self.state.settings.read().clone();
+        let widths: ColumnWidths = settings.columns.clone();
+        let filters = self.state.filters.read().filters.clone();
+        let bookmarks = self.state.bookmarks.read().bookmarks.clone();
+        let status = self.state.index.status();
+        let total_matches = self.results.len();
+        let table_focused = self.table_focus.is_focused(window);
+        let selected_dir_size = self
+            .selected_item
+            .as_ref()
+            .filter(|i| i.is_dir && settings.show_folder_sizes)
+            .and_then(|i| self.state.dir_size_or_request(&i.path));
+
+        let filter_strip = filters.iter().fold(
+            div()
+                .flex()
+                .items_center()
+                .gap(px(4.0))
+                .overflow_hidden(),
+            |bar, f| {
+                let fid = f.id.clone();
+                let active = self.active_filter_id == f.id;
+                bar.child(pill_toggle(
+                    format!("flt-pill-{}", f.id),
+                    f.name.clone(),
+                    active,
+                    cx.listener(move |this, _, _, cx| {
+                        this.active_filter_id.clone_from(&fid);
+                        this.refresh_search(cx);
+                    }),
+                ))
+            },
+        );
+
+        let bookmark_strip = bookmarks.iter().take(4).fold(
+            div().flex().items_center().gap(px(4.0)),
+            |bar, b| {
+                let bm = b.clone();
+                bar.child(pill_toggle(
+                    format!("bm-pill-{}", b.id),
+                    format!("★ {}", b.name),
+                    false,
+                    cx.listener(move |this, _, _, cx| {
+                        this.apply_bookmark(&bm, cx);
+                    }),
+                ))
+            },
+        );
+
+        let results_clone = self.results.clone();
+        let parsed_clone = self.parsed_query.clone();
+        let selected_row = self.selected_row;
+        let show_folder_sizes = settings.show_folder_sizes;
+        let state_for_rows = Arc::clone(&self.state);
+        let widths_for_rows = widths.clone();
+
+        let list = uniform_list(
+            "main-result-list",
+            total_matches,
+            cx.processor(move |this, range: Range<usize>, _, cx| {
+                let snap = state_for_rows.index.snapshot_index();
+                let cb = RowCallbacks {
+                    click: handle_row_click,
+                    double_click: handle_row_double_click,
+                    right_click: handle_row_right_click,
+                };
+                let _ = &this.sort;
+                render_rows(
+                    &state_for_rows,
+                    &results_clone,
+                    snap.as_deref(),
+                    parsed_clone.as_ref(),
+                    &widths_for_rows,
+                    selected_row,
+                    show_folder_sizes,
+                    table_focused,
+                    range,
+                    &cb,
+                    cx,
+                )
+            }),
+        )
+        .track_scroll(&self.scroll)
+        .flex_1();
+
+        let (live_label, live_color) = if let Some(n) = status.scanning {
+            (format!("Scanning ({n} items)…"), theme::warning())
+        } else if status.live {
+            ("USN Journal Live".to_owned(), theme::success())
+        } else {
+            ("Folder Watch".to_owned(), theme::text_muted())
+        };
+        let indexed_str = status
+            .count
+            .map_or_else(|| "Building index…".to_owned(), |c| format!("{c} indexed"));
+
+        let preview_panel = if settings.show_preview {
+            let preview_data = self.state.current_preview();
+            Some(render_preview_pane(
+                self.selected_item.as_ref(),
+                &preview_data,
+                selected_dir_size,
+            ))
+        } else {
+            None
+        };
+
+        let modal = match self.active_dialog {
+            ActiveDialog::None => None,
+            ActiveDialog::Settings => Some(render_settings_modal(&self.state, &self.dialogs, cx)),
+            ActiveDialog::FilterManager => {
+                let cur_q = self.search_input.read(cx).committed_text();
+                Some(render_filter_manager_modal(
+                    &self.state,
+                    &self.dialogs,
+                    &self.active_filter_id,
+                    &cur_q,
+                    self.sort,
+                    cx,
+                ))
+            }
+        };
+
+        let (ver_label, ver_color) = match self.state.update_status() {
+            UpdateStatus::Available(info) => (format!("⬆ v{}", info.version), theme::accent()),
+            _ => (format!("v{}", build_info::VERSION), theme::text_muted()),
+        };
+
+        div()
+            .id("main-window-root")
+            .relative()
+            .size_full()
+            .flex()
+            .flex_col()
+            .bg(theme::bg())
+            .text_color(theme::text())
+            .ui_font()
+            .key_context(CONTEXT)
+            .track_focus(&self.focus_handle)
+            .on_action(cx.listener(Self::on_focus_search))
+            .on_action(cx.listener(Self::on_row_up))
+            .on_action(cx.listener(Self::on_row_down))
+            .on_action(cx.listener(Self::on_page_up))
+            .on_action(cx.listener(Self::on_page_down))
+            .on_action(cx.listener(Self::on_home))
+            .on_action(cx.listener(Self::on_end))
+            .on_action(cx.listener(Self::on_open_selected))
+            .on_action(cx.listener(Self::on_reveal_selected))
+            .on_action(cx.listener(Self::on_copy_paths))
+            .on_action(cx.listener(Self::on_copy_files))
+            .on_action(cx.listener(Self::on_trash_selected))
+            .on_action(cx.listener(Self::on_delete_permanent))
+            .on_action(cx.listener(Self::on_props))
+            .on_action(cx.listener(Self::on_rebuild))
+            // Search & action bar
+            .child(
+                div()
+                    .px(px(10.0))
+                    .py(px(8.0))
+                    .flex()
+                    .items_center()
+                    .gap(px(8.0))
+                    .bg(theme::surface_alt())
+                    .border_b_1()
+                    .border_color(theme::border())
+                    .child(
+                        div()
+                            .flex_1()
+                            .h(px(30.0))
+                            .px(px(10.0))
+                            .flex()
+                            .items_center()
+                            .gap(px(8.0))
+                            .rounded(theme::r_md())
+                            .border_1()
+                            .border_color(theme::border_strong())
+                            .bg(theme::surface())
+                            .child(div().text_size(px(13.0)).text_color(theme::accent()).child("⌕"))
+                            .child(div().flex_1().text_size(px(13.0)).child(self.search_input.clone())),
+                    )
+                    .child(pill_toggle("mod-case", "Aa", self.modifiers.case_sensitive, cx.listener(|this, _, _, cx| {
+                        this.modifiers.case_sensitive = !this.modifiers.case_sensitive;
+                        this.refresh_search(cx);
+                    })))
+                    .child(pill_toggle("mod-ww", "\\b", self.modifiers.whole_word, cx.listener(|this, _, _, cx| {
+                        this.modifiers.whole_word = !this.modifiers.whole_word;
+                        this.refresh_search(cx);
+                    })))
+                    .child(pill_toggle("mod-path", "\\", self.modifiers.match_path, cx.listener(|this, _, _, cx| {
+                        this.modifiers.match_path = !this.modifiers.match_path;
+                        this.refresh_search(cx);
+                    })))
+                    .child(pill_toggle("mod-regex", ".*", self.modifiers.regex, cx.listener(|this, _, _, cx| {
+                        this.modifiers.regex = !this.modifiers.regex;
+                        this.refresh_search(cx);
+                    })))
+                    .child(pill_toggle("mod-py", "拼", self.modifiers.pinyin, cx.listener(|this, _, _, cx| {
+                        this.modifiers.pinyin = !this.modifiers.pinyin;
+                        this.refresh_search(cx);
+                    })))
+                    .child(pill_toggle("btn-preview", "Preview", settings.show_preview, cx.listener(|this, _, _, cx| {
+                        let mut next = this.state.settings.read().clone();
+                        next.show_preview = !next.show_preview;
+                        let enabled = next.show_preview;
+                        this.state.update_settings(next);
+                        if enabled && let Some(item) = &this.selected_item {
+                            let raw = this.search_input.read(cx).committed_text();
+                            this.state.request_preview(item.path.clone(), item.is_dir, extract_content_needle(&raw));
+                        }
+                        cx.notify();
+                    })))
+                    .child(action_button("btn-filters", "Filters", false, cx.listener(|this, _, _, cx| {
+                        this.active_dialog = ActiveDialog::FilterManager;
+                        cx.notify();
+                    })))
+                    .child(action_button("btn-settings", "Settings", false, cx.listener(|this, _, _, cx| {
+                        this.active_dialog = ActiveDialog::Settings;
+                        cx.notify();
+                    }))),
+            )
+            // Filter & bookmark bar
+            .child(
+                div()
+                    .px(px(10.0))
+                    .py(px(5.0))
+                    .flex()
+                    .items_center()
+                    .justify_between()
+                    .gap(px(8.0))
+                    .bg(theme::surface())
+                    .border_b_1()
+                    .border_color(theme::border())
+                    .child(filter_strip)
+                    .child(bookmark_strip),
+            )
+            // Center table + collapsible preview
+            .child(
+                div()
+                    .flex_1()
+                    .min_h_0()
+                    .flex()
+                    .child(
+                        div()
+                            .id("table-focus-region")
+                            .track_focus(&self.table_focus)
+                            .flex_1()
+                            .min_w_0()
+                            .h_full()
+                            .flex()
+                            .flex_col()
+                            .bg(theme::surface())
+                            .child(render_header(&widths, self.sort, cx, |this, col, _, cx| {
+                                this.toggle_sort(col, cx);
+                            }))
+                            .when(total_matches == 0, |d| {
+                                d.child(
+                                    div()
+                                        .flex_1()
+                                        .flex()
+                                        .items_center()
+                                        .justify_center()
+                                        .text_size(px(13.0))
+                                        .text_color(theme::text_placeholder())
+                                        .child("No matching files"),
+                                )
+                            })
+                            .when(total_matches > 0, |d| d.child(list)),
+                    )
+                    .when_some(preview_panel, gpui::ParentElement::child),
+            )
+            // Status bar
+            .child(
+                div()
+                    .h(px(24.0))
+                    .px(px(10.0))
+                    .flex()
+                    .items_center()
+                    .justify_between()
+                    .bg(theme::surface_alt())
+                    .border_t_1()
+                    .border_color(theme::border())
+                    .text_size(px(11.5))
+                    .text_color(theme::text_muted())
+                    .child(
+                        div()
+                            .flex()
+                            .items_center()
+                            .gap(px(12.0))
+                            .child(format!("{total_matches} objects ({indexed_str})"))
+                            .child(format!("{:.1} ms", self.last_elapsed_ms))
+                            .when_some(self.selected_item.as_ref(), |d, it| {
+                                let p = it.path.clone();
+                                d.child(
+                                    div()
+                                        .id("status-term")
+                                        .cursor(gpui::CursorStyle::PointingHand)
+                                        .hover(|s| s.text_color(theme::accent()))
+                                        .on_click(move |_, _, _| {
+                                            open_terminal(&p);
+                                        })
+                                        .child(format!("▸ {}", it.path.display())),
+                                )
+                            }),
+                    )
+                    .child(
+                        div()
+                            .flex()
+                            .items_center()
+                            .gap(px(12.0))
+                            .child(
+                                div()
+                                    .id("status-version-pill")
+                                    .cursor(gpui::CursorStyle::PointingHand)
+                                    .text_color(ver_color)
+                                    .hover(|s| s.text_color(theme::accent()))
+                                    .on_click(cx.listener(|this, _, _, cx| {
+                                        this.active_dialog = ActiveDialog::Settings;
+                                        cx.notify();
+                                    }))
+                                    .child(ver_label),
+                            )
+                            .child(status_pill(live_label, live_color)),
+                    ),
+            )
+            .when_some(modal, gpui::ParentElement::child)
+    }
+}

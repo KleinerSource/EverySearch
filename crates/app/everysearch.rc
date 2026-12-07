@@ -1,0 +1,30 @@
+// Windows application resources: resource ID 1 icon (used by GPUI window/taskbar & tray)
+// and PE VS_VERSION_INFO metadata. Expanded by `build.rs` into OUT_DIR.
+#include <winver.h>
+
+1 ICON "@ICON@"
+
+VS_VERSION_INFO VERSIONINFO
+FILEVERSION @FILEVERSION@
+PRODUCTVERSION @FILEVERSION@
+FILEOS VOS_NT_WINDOWS32
+FILETYPE VFT_APP
+BEGIN
+  BLOCK "StringFileInfo"
+  BEGIN
+    BLOCK "040904B0"
+    BEGIN
+      VALUE "CompanyName", "EverySearch contributors"
+      VALUE "FileDescription", "EverySearch Global File Search"
+      VALUE "FileVersion", "@VERSION@"
+      VALUE "InternalName", "everysearch"
+      VALUE "OriginalFilename", "everysearch.exe"
+      VALUE "ProductName", "EverySearch"
+      VALUE "ProductVersion", "@VERSION@"
+    END
+  END
+  BLOCK "VarFileInfo"
+  BEGIN
+    VALUE "Translation", 0x0409, 1200
+  END
+END

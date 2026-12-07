@@ -1,0 +1,12 @@
+# Changelog
+
+All notable changes to EverySearch are documented in this file.
+
+## [0.1.0] - 2026-12-07
+
+### Added
+- **Core Search & Index Engine (`everysearch-engine`)**: Columnar memory-mapped index (`ESIDX001`), incremental overlay + checkpoints (`ESCKP001`), recursive-descent Everything query AST (boolean logic, modifiers, wildcards, regex, Pinyin, size/date/attribute/depth/content predicates), 4-byte packed `ResultSet` with Rayon parallel columnar sorting, built-in/custom filters & bookmarks, and instant folder size calculation.
+- **NTFS/ReFS Service (`everysearch-indexd`)**: Optional `EverySearchIndex` Windows service for direct `$MFT` enumeration and live NTFS/ReFS USN change journal tracking (`everysearch.exe --indexd`).
+- **Windows Integration & CLI (`everysearch-platform`, `everysearch-cli`)**: Native Shell context menus, system icons, global hotkeys, notification tray, `CF_HDROP`/text clipboard, OLE drag-drop, WinHTTP client, and `es.exe` with live IPC + offline mmap fallback + CSV/EFU/JSON export.
+- **Dual-Window Desktop UI (`everysearch-ui`, `everysearch-app`)**: GPUI Classic Main Window (modifier toggles, filters/bookmarks, virtualized multi-column table, collapsible preview pane, settings & filter dialogs) and floating Spotlight-style Quick Launcher (`Alt+Space`), with PE icon/version resources and built-in GitHub Releases SHA-256 auto-updater.
+- **Installer & Release Automation**: Inno Setup 6 installer (`installer/everysearch.iss`), portable ZIP packager (`scripts/package-release.ps1`), and GitHub Actions CI + Release workflows.

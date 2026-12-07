@@ -1,0 +1,125 @@
+name: Release
+
+on:
+  push:
+    tags:
+      - "v*"
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: "Tag to build and release (defaults to ref_name)"
+        required: false
+        type: string
+
+permissions:
+  contents: write
+
+jobs:
+  build-and-release:
+    name: Build Setup & Publish Release
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          components: clippy
+
+      - uses: Swatinem/rust-cache@v2
+        with:
+          shared-key: release-windows
+
+      - name: Resolve version & validate against Cargo.toml
+        shell: pwsh
+        env:
+          INPUT_TAG: ${{ github.event.inputs.tag }}
+          REF_NAME: ${{ github.ref_name }}
+          COMMIT_SHA: ${{ github.sha }}
+          REPO: ${{ github.repository }}
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $tag = if ([string]::IsNullOrWhiteSpace($env:INPUT_TAG)) { $env:REF_NAME } else { $env:INPUT_TAG.Trim() }
+          if (-not $tag.StartsWith('v')) {
+            throw "Release tag must start with 'v': $tag"
+          }
+          $version = $tag.Substring(1)
+          $core = ($version -split '[-+]', 2)[0]
+          $cargoToml = Get-Content 'Cargo.toml' -Raw
+          if ($cargoToml -notmatch '(?m)^version\s*=\s*"([^"]+)"') {
+            throw "Could not find workspace.package.version in Cargo.toml"
+          }
+          $pkgVersion = $Matches[1]
+          if ($core -ne $pkgVersion) {
+            throw "Tag core version ($core) does not match Cargo.toml ($pkgVersion)"
+          }
+          $channel = if ($version -match '-rc\.') { 'rc' } elseif ($version -match '-') { 'nightly' } else { 'stable' }
+          $commit = if ($env:COMMIT_SHA.Length -ge 8) { $env:COMMIT_SHA.Substring(0, 8) } else { $env:COMMIT_SHA }
+
+          "RELEASE_TAG=$tag" | Out-File $env:GITHUB_ENV -Append -Encoding utf8
+          "EVERYSEARCH_VERSION=$version" | Out-File $env:GITHUB_ENV -Append -Encoding utf8
+          "EVERYSEARCH_CHANNEL=$channel" | Out-File $env:GITHUB_ENV -Append -Encoding utf8
+          "EVERYSEARCH_COMMIT=$commit" | Out-File $env:GITHUB_ENV -Append -Encoding utf8
+          "EVERYSEARCH_RELEASES_REPO=$env:REPO" | Out-File $env:GITHUB_ENV -Append -Encoding utf8
+
+      - name: Clippy
+        run: cargo clippy --workspace --all-targets --locked -- -D warnings
+
+      - name: Test
+        run: cargo test --workspace --locked
+
+      - name: Build release binaries
+        run: cargo build --release --locked -p everysearch-app -p everysearch-cli
+
+      - name: Install Inno Setup
+        uses: ./.github/actions/install-inno-setup
+
+      - name: Package Setup EXE & Portable ZIP
+        shell: pwsh
+        run: pwsh -NoProfile -ExecutionPolicy Bypass -File scripts/package-release.ps1 -Version "$env:EVERYSEARCH_VERSION"
+
+      - name: Extract changelog notes
+        id: notes
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $ver = $env:EVERYSEARCH_VERSION
+          $notesFile = Join-Path $env:RUNNER_TEMP 'release-notes.md'
+          $changelog = Get-Content 'CHANGELOG.md' -Raw
+          $pattern = "(?ms)^## \[$([regex]::Escape($ver))\][^\r\n]*\r?\n(.*?)(?=^## \[|\z)"
+          if ($changelog -match $pattern) {
+            Set-Content -Path $notesFile -Value $Matches[1].Trim() -Encoding utf8
+            "has_notes=true" | Out-File $env:GITHUB_OUTPUT -Append -Encoding utf8
+          } else {
+            "has_notes=false" | Out-File $env:GITHUB_OUTPUT -Append -Encoding utf8
+          }
+          "notes_file=$notesFile" | Out-File $env:GITHUB_OUTPUT -Append -Encoding utf8
+
+      - name: Publish GitHub Release
+        shell: pwsh
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $ver = $env:EVERYSEARCH_VERSION
+          $tag = $env:RELEASE_TAG
+          $args = @('release', 'create', $tag, '--title', "EverySearch v$ver")
+          if ($env:EVERYSEARCH_CHANNEL -ne 'stable') {
+            $args += '--prerelease'
+          }
+          if ('${{ steps.notes.outputs.has_notes }}' -eq 'true') {
+            $args += @('--notes-file', '${{ steps.notes.outputs.notes_file }}')
+          } else {
+            $args += '--generate-notes'
+          }
+          $assets = Get-ChildItem 'dist' -File | Where-Object {
+            $_.Name -like '*.exe' -or $_.Name -like '*.zip' -or $_.Name -like '*.sha256' -or $_.Name -eq 'SHA256SUMS.txt'
+          } | ForEach-Object { $_.FullName }
+          if (-not $assets) { throw "No release assets found in dist/" }
+          $args += $assets
+          & gh @args
+          if ($LASTEXITCODE -ne 0) {
+            throw "gh release create failed with exit code $LASTEXITCODE"
+          }
