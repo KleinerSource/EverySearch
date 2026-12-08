@@ -2,6 +2,13 @@
 
 All notable changes to EverySearch are documented in this file.
 
+## [0.4.6] - 2026-12-08
+
+### Fixed
+- **Double-Click File/Folder & Shell Action Crash (`修复双击打开文件/文件夹偶发崩溃`)**:
+  - Moved Windows Shell execution and COM modal calls (`open_item`, `reveal_in_explorer`, `show_properties`, `open_with`, `open_terminal`, `run_as_admin`) off the GPUI UI thread onto dedicated background STA threads using `ShellExecuteExW` (`SEE_MASK_NOASYNC | SEE_MASK_FLAG_LOG_USAGE`), preventing Explorer COM/DDE message pumping from re-entering GPUI while `AppCell` is mutably borrowed.
+  - Offloaded Recycle Bin / permanent delete (`delete_items`) and elevated index service UAC prompts (`launch_elevated_indexd`) from UI callbacks to `background_executor()`, offloaded `frecency.json` writes off the UI thread, restricted table row double-clicks to `click_count == 2`, and added a panic log writer to `%LOCALAPPDATA%\EverySearch\crash.log`.
+
 ## [0.4.5] - 2026-12-07
 
 ### Fixed

@@ -559,11 +559,7 @@ impl MainWindow {
     }
 
     fn on_trash_selected(&mut self, _: &TrashSelected, _: &mut Window, cx: &mut Context<Self>) {
-        if let Some(item) = &self.selected_item
-            && delete_items(std::slice::from_ref(&item.path), false, true)
-        {
-            self.refresh_search(cx);
-        }
+        self.delete_selected(false, cx);
     }
 
     fn on_delete_permanent(
@@ -572,11 +568,24 @@ impl MainWindow {
         _: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        if let Some(item) = &self.selected_item
-            && delete_items(std::slice::from_ref(&item.path), true, true)
-        {
-            self.refresh_search(cx);
-        }
+        self.delete_selected(true, cx);
+    }
+
+    fn delete_selected(&mut self, permanent: bool, cx: &mut Context<Self>) {
+        let Some(item) = &self.selected_item else {
+            return;
+        };
+        let path = item.path.clone();
+        cx.spawn(async move |this, cx| {
+            let ok = cx
+                .background_executor()
+                .spawn(async move { delete_items(&[path], permanent, true) })
+                .await;
+            if ok {
+                let _ = this.update(cx, Self::refresh_search);
+            }
+        })
+        .detach();
     }
 
     fn on_props(&mut self, _: &PropertiesSelected, _: &mut Window, _: &mut Context<Self>) {

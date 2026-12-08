@@ -67,6 +67,7 @@ pub fn uninstall_cleanup(keep_settings: bool) {
 
 /// Starts the EverySearch desktop application.
 pub fn run(initial_query: Option<String>) {
+    install_panic_logger();
     application()
         .with_quit_mode(QuitMode::Explicit)
         .run(move |cx: &mut App| {
@@ -389,4 +390,44 @@ fn open_launcher_window(
         },
     )
     .ok()
+}
+
+fn install_panic_logger() {
+    use std::io::Write as _;
+
+    static INSTALLED: std::sync::Once = std::sync::Once::new();
+    INSTALLED.call_once(|| {
+        let prev = std::panic::take_hook();
+        std::panic::set_hook(Box::new(move |info| {
+            let secs = std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map_or(0, |d| d.as_secs());
+            let cur = std::thread::current();
+            let thread_name = cur.name().unwrap_or("unnamed");
+            let loc = info
+                .location()
+                .map_or_else(|| "unknown".to_owned(), |l| format!("{}:{}", l.file(), l.line()));
+            let payload = info
+                .payload()
+                .downcast_ref::<&str>()
+                .copied()
+                .or_else(|| info.payload().downcast_ref::<String>().map(String::as_str))
+                .unwrap_or("<non-string panic payload>");
+            if let Some(dir) = paths::local_dir() {
+                let _ = std::fs::create_dir_all(&dir);
+                if let Ok(mut file) = std::fs::OpenOptions::new()
+                    .create(true)
+                    .append(true)
+                    .open(dir.join("crash.log"))
+                {
+                    let _ = writeln!(
+                        file,
+                        "[{secs}] v{} thread={thread_name} at={loc}: {payload}",
+                        build_info::VERSION
+                    );
+                }
+            }
+            prev(info);
+        }));
+    });
 }

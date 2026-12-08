@@ -1493,27 +1493,43 @@ fn render_tab_service(
                     "svc-install",
                     if svc_installed { s.btn_svc_reinstall } else { s.btn_svc_install },
                     false,
-                    cx.listener(|this, _, _, cx| {
-                        let s = i18n::strings();
-                        let ok = launch_elevated_indexd("install");
-                        this.dialogs.status_note = Some(if ok {
-                            s.note_svc_install_ok.to_owned()
-                        } else {
-                            s.note_uac_failed.to_owned()
-                        });
-                        cx.notify();
+                    cx.listener(|_, _, _, cx| {
+                        cx.spawn(async move |this, cx| {
+                            let ok = cx
+                                .background_executor()
+                                .spawn(async move { launch_elevated_indexd("install") })
+                                .await;
+                            let _ = this.update(cx, |this, cx| {
+                                let s = i18n::strings();
+                                this.dialogs.status_note = Some(if ok {
+                                    s.note_svc_install_ok.to_owned()
+                                } else {
+                                    s.note_uac_failed.to_owned()
+                                });
+                                cx.notify();
+                            });
+                        })
+                        .detach();
                     }),
                 ))
                 .when(svc_installed, |d| {
-                    d.child(action_button("svc-uninstall", s.btn_svc_uninstall, false, cx.listener(|this, _, _, cx| {
-                        let s = i18n::strings();
-                        let ok = launch_elevated_indexd("uninstall");
-                        this.dialogs.status_note = Some(if ok {
-                            s.note_svc_uninstall_ok.to_owned()
-                        } else {
-                            s.note_uac_failed.to_owned()
-                        });
-                        cx.notify();
+                    d.child(action_button("svc-uninstall", s.btn_svc_uninstall, false, cx.listener(|_, _, _, cx| {
+                        cx.spawn(async move |this, cx| {
+                            let ok = cx
+                                .background_executor()
+                                .spawn(async move { launch_elevated_indexd("uninstall") })
+                                .await;
+                            let _ = this.update(cx, |this, cx| {
+                                let s = i18n::strings();
+                                this.dialogs.status_note = Some(if ok {
+                                    s.note_svc_uninstall_ok.to_owned()
+                                } else {
+                                    s.note_uac_failed.to_owned()
+                                });
+                                cx.notify();
+                            });
+                        })
+                        .detach();
                     })))
                 })
                 .child(action_button("svc-rebuild", s.btn_rebuild_index, true, cx.listener(|this, _, _, cx| {

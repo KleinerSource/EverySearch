@@ -226,7 +226,7 @@ pub(crate) fn render_rows<T: 'static>(
             .on_mouse_down(
                 MouseButton::Left,
                 cx.listener(move |this, ev: &gpui::MouseDownEvent, window, cx| {
-                    if ev.click_count >= 2 {
+                    if ev.click_count == 2 {
                         on_double(this, row_ix, click_item.clone(), window, cx);
                     } else {
                         on_click(this, row_ix, click_item.clone(), ev.position, window, cx);

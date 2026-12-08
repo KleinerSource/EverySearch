@@ -711,14 +711,16 @@ impl AppState {
                 })
                 .collect()
         };
-        if let Some(dst) = paths::frecency_file()
-            && let Some(parent) = dst.parent()
-        {
-            let _ = fs::create_dir_all(parent);
-            if let Ok(json) = serde_json::to_string(&saved) {
-                let _ = fs::write(dst, json);
+        everysearch_platform::spawn_thread("everysearch-frecency-save", move || {
+            if let Some(dst) = paths::frecency_file()
+                && let Some(parent) = dst.parent()
+            {
+                let _ = fs::create_dir_all(parent);
+                if let Ok(json) = serde_json::to_string(&saved) {
+                    let _ = fs::write(dst, json);
+                }
             }
-        }
+        });
     }
 
     /// Looks up a cached icon or enqueues asynchronous extraction from Windows Shell.
