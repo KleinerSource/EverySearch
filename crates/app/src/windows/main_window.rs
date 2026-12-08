@@ -23,7 +23,7 @@ use everysearch_ui::components::{action_button, pill_toggle, status_pill};
 use everysearch_ui::text_input::{InputEvent, TextInput};
 use everysearch_ui::theme::{self, ThemeMode, UiFont as _, apply_mode};
 use gpui::{
-    App, Context, Entity, FocusHandle, Focusable, KeyBinding, KeyDownEvent, MouseButton,
+    App, Context, Entity, FocusHandle, Focusable, KeyBinding, KeyDownEvent, Modifiers, MouseButton,
     MouseMoveEvent, Pixels, Point, Render, ScrollStrategy, Styled as _, Subscription,
     UniformListScrollHandle, Window, actions, div, prelude::*, px, uniform_list,
 };
@@ -39,7 +39,10 @@ use crate::windows::dialogs::{
 };
 use crate::windows::preview_pane::render_preview_pane;
 use crate::windows::quick_look::render_quick_look_overlay;
-use crate::windows::result_table::{RowCallbacks, render_header, render_rows};
+use crate::windows::result_table::{RowCallbacks, RowSelection, render_header, render_rows};
+
+const MAX_BULK_ITEMS: usize = 10_000;
+const MAX_OPEN_AT_ONCE: usize = 15;
 
 actions!(
     main_window,
@@ -58,7 +61,21 @@ actions!(
         RowHome,
         /// Jumps to last row.
         RowEnd,
-        /// Opens the selected row.
+        /// Selects all rows in the result table.
+        SelectAllRows,
+        /// Extends selection one row up.
+        ExtendRowUp,
+        /// Extends selection one row down.
+        ExtendRowDown,
+        /// Extends selection one page up.
+        ExtendRowPageUp,
+        /// Extends selection one page down.
+        ExtendRowPageDown,
+        /// Extends selection to first row.
+        ExtendRowHome,
+        /// Extends selection to last row.
+        ExtendRowEnd,
+        /// Opens the selected row(s).
         OpenSelected,
         /// Reveals selected item in File Explorer.
         RevealSelected,
@@ -107,6 +124,13 @@ pub(crate) fn bind_keys(cx: &mut App) {
         KeyBinding::new("pagedown", RowPageDown, ctx),
         KeyBinding::new("home", RowHome, ctx),
         KeyBinding::new("end", RowEnd, ctx),
+        KeyBinding::new("ctrl-a", SelectAllRows, table_ctx),
+        KeyBinding::new("shift-up", ExtendRowUp, ctx),
+        KeyBinding::new("shift-down", ExtendRowDown, ctx),
+        KeyBinding::new("shift-pageup", ExtendRowPageUp, ctx),
+        KeyBinding::new("shift-pagedown", ExtendRowPageDown, ctx),
+        KeyBinding::new("shift-home", ExtendRowHome, table_ctx),
+        KeyBinding::new("shift-end", ExtendRowEnd, table_ctx),
         KeyBinding::new("enter", OpenSelected, ctx),
         KeyBinding::new("ctrl-enter", RevealSelected, ctx),
         KeyBinding::new("ctrl-c", CopyPaths, ctx),
@@ -139,15 +163,17 @@ pub(crate) struct MainWindow {
     modifiers: QueryModifiers,
     sort: SortSpec,
     pub(crate) active_filter_id: String,
-    selected_row: Option<usize>,
+    selection: RowSelection,
     selected_item: Option<ResolvedItem>,
+    last_query_key: String,
     pub(crate) active_dialog: ActiveDialog,
     pub(crate) settings_tab: SettingsTab,
     pub(crate) dialogs: DialogInputs,
     pub(crate) quick_look_open: bool,
     pub(crate) quick_look_zoom: f32,
     pub(crate) quick_look_pdf_page: u32,
-    drag_candidate: Option<(Point<Pixels>, PathBuf)>,
+    drag_candidate: Option<(Point<Pixels>, usize)>,
+    collapse_on_mouse_up: Option<usize>,
     dragging: bool,
     search_gen: Arc<AtomicU64>,
     cancel_search: Arc<AtomicBool>,
@@ -202,8 +228,9 @@ impl MainWindow {
             modifiers: QueryModifiers::default(),
             sort: SortSpec::default(),
             active_filter_id: "all".to_owned(),
-            selected_row: None,
+            selection: RowSelection::default(),
             selected_item: None,
+            last_query_key: String::new(),
             active_dialog: ActiveDialog::None,
             settings_tab: SettingsTab::General,
             dialogs,
@@ -211,6 +238,7 @@ impl MainWindow {
             quick_look_zoom: 1.0,
             quick_look_pdf_page: 0,
             drag_candidate: None,
+            collapse_on_mouse_up: None,
             dragging: false,
             search_gen: Arc::new(AtomicU64::new(0)),
             cancel_search: Arc::new(AtomicBool::new(false)),
@@ -295,6 +323,7 @@ impl MainWindow {
         );
         self.parsed_query = Some(parsed);
 
+        let query_key = format!("{}\x1f{}", self.active_filter_id, effective_query);
         let state = Arc::clone(&self.state);
         let gen_counter = Arc::clone(&self.search_gen);
         cx.spawn(async move |this, cx| {
@@ -321,26 +350,31 @@ impl MainWindow {
             }
             let _ = this.update(cx, |win, cx| {
                 let prev_path = win.selected_item.as_ref().map(|i| i.path.clone());
+                let query_changed = win.last_query_key != query_key;
+                win.last_query_key = query_key;
                 win.results = res;
                 win.last_elapsed_ms = elapsed_ms;
-                if win.results.is_empty() {
-                    win.selected_row = None;
+                let total = win.results.len();
+                if total == 0 {
+                    win.selection.clear();
                     win.selected_item = None;
                 } else {
-                    let keep = win
-                        .selected_row
-                        .filter(|&r| r < win.results.len())
-                        .or(Some(0));
-                    win.selected_row = keep;
-                    if let Some(r) = keep {
-                        win.selected_item = win.results.resolve_row(r);
-                        let same_item = prev_path.is_some()
-                            && win.selected_item.as_ref().map(|i| &i.path) == prev_path.as_ref();
-                        if !same_item {
-                            win.quick_look_pdf_page = 0;
-                            win.quick_look_zoom = 1.0;
-                            win.request_current_preview(cx);
+                    if query_changed || win.selection.count(total) == 0 {
+                        win.selection.select_single(0, total);
+                    } else {
+                        win.selection.clamp_to_len(total);
+                        if win.selection.count(total) == 0 {
+                            win.selection.select_single(0, total);
                         }
+                    }
+                    let cur = win.selection.cursor().unwrap_or(0);
+                    win.selected_item = win.results.resolve_row(cur);
+                    let same_item = prev_path.is_some()
+                        && win.selected_item.as_ref().map(|i| &i.path) == prev_path.as_ref();
+                    if !same_item {
+                        win.quick_look_pdf_page = 0;
+                        win.quick_look_zoom = 1.0;
+                        win.request_current_preview(cx);
                     }
                 }
                 cx.notify();
@@ -365,27 +399,63 @@ impl MainWindow {
             };
         }
         self.results = self.results.resort(self.sort);
-        if let Some(row) = self.selected_row {
-            self.selected_item = self.results.resolve_row(row);
+        let len = self.results.len();
+        if len == 0 {
+            self.selection.clear();
+            self.selected_item = None;
+        } else {
+            let cur = self.selection.cursor().map_or(0, |r| r.min(len - 1));
+            self.selection.select_single(cur, len);
+            self.selected_item = self.results.resolve_row(cur);
         }
         cx.notify();
     }
 
-    fn select_row(&mut self, row: usize, item: Option<ResolvedItem>, cx: &mut Context<Self>) {
-        if self.results.is_empty() {
-            return;
+    fn selected_items(&self, cap: usize) -> Vec<ResolvedItem> {
+        let len = self.results.len();
+        self.selection
+            .selected_indices(len, cap)
+            .into_iter()
+            .filter_map(|row| self.results.resolve_row(row))
+            .collect()
+    }
+
+    fn selected_paths(&self, cap: usize) -> Vec<PathBuf> {
+        let mut paths: Vec<PathBuf> = self
+            .selected_items(cap)
+            .into_iter()
+            .map(|i| i.path)
+            .collect();
+        if paths.is_empty()
+            && let Some(item) = &self.selected_item
+        {
+            paths.push(item.path.clone());
         }
-        let clamped = row.min(self.results.len() - 1);
-        let item = item.or_else(|| self.results.resolve_row(clamped));
+        paths
+    }
+
+    fn sync_cursor_item(
+        &mut self,
+        item_hint: Option<ResolvedItem>,
+        scroll: bool,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(cur) = self.selection.cursor() else {
+            self.selected_item = None;
+            cx.notify();
+            return;
+        };
+        let item = item_hint.or_else(|| self.results.resolve_row(cur));
         let path_changed = self.selected_item.as_ref().map(|i| &i.path)
             != item.as_ref().map(|i| &i.path);
-        self.selected_row = Some(clamped);
         self.selected_item = item;
         if path_changed {
             self.quick_look_pdf_page = 0;
             self.quick_look_zoom = 1.0;
         }
-        self.scroll.scroll_to_item(clamped, ScrollStrategy::Nearest);
+        if scroll {
+            self.scroll.scroll_to_item(cur, ScrollStrategy::Nearest);
+        }
         self.request_current_preview(cx);
         cx.notify();
     }
@@ -441,7 +511,7 @@ impl MainWindow {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        self.move_selection(delta, window, cx);
+        self.move_selection(delta, false, window, cx);
     }
 
     pub(crate) fn step_quick_look_prev(&mut self, window: &mut Window, cx: &mut Context<Self>) {
@@ -458,7 +528,7 @@ impl MainWindow {
             }
             return;
         }
-        self.move_selection(-1, window, cx);
+        self.move_selection(-1, false, window, cx);
     }
 
     pub(crate) fn step_quick_look_next(&mut self, window: &mut Window, cx: &mut Context<Self>) {
@@ -475,22 +545,34 @@ impl MainWindow {
             }
             return;
         }
-        self.move_selection(1, window, cx);
+        self.move_selection(1, false, window, cx);
     }
 
-    fn move_selection(&mut self, delta: isize, window: &mut Window, cx: &mut Context<Self>) {
-        if self.results.is_empty() {
+    fn move_selection(
+        &mut self,
+        delta: isize,
+        extend: bool,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let len = self.results.len();
+        if len == 0 {
             return;
         }
-        let cur = self.selected_row.unwrap_or(0);
-        let max_row = self.results.len() - 1;
+        let cur = self.selection.cursor().unwrap_or(0);
+        let max_row = len - 1;
         let next = if delta < 0 {
             cur.saturating_sub(delta.unsigned_abs())
         } else {
             cur.saturating_add(delta.unsigned_abs()).min(max_row)
         };
         self.table_focus.focus(window, cx);
-        self.select_row(next, None, cx);
+        if extend {
+            self.selection.select_range(next, len);
+        } else {
+            self.selection.select_single(next, len);
+        }
+        self.sync_cursor_item(None, true, cx);
     }
 
     fn on_focus_search(&mut self, _: &FocusSearch, window: &mut Window, cx: &mut Context<Self>) {
@@ -501,41 +583,122 @@ impl MainWindow {
     }
 
     fn on_row_up(&mut self, _: &RowUp, window: &mut Window, cx: &mut Context<Self>) {
-        self.move_selection(-1, window, cx);
+        self.move_selection(-1, false, window, cx);
     }
 
     fn on_row_down(&mut self, _: &RowDown, window: &mut Window, cx: &mut Context<Self>) {
-        self.move_selection(1, window, cx);
+        self.move_selection(1, false, window, cx);
     }
 
     fn on_page_up(&mut self, _: &RowPageUp, window: &mut Window, cx: &mut Context<Self>) {
-        self.move_selection(-20, window, cx);
+        self.move_selection(-20, false, window, cx);
     }
 
     fn on_page_down(&mut self, _: &RowPageDown, window: &mut Window, cx: &mut Context<Self>) {
-        self.move_selection(20, window, cx);
+        self.move_selection(20, false, window, cx);
     }
 
     fn on_home(&mut self, _: &RowHome, window: &mut Window, cx: &mut Context<Self>) {
-        self.table_focus.focus(window, cx);
-        self.select_row(0, None, cx);
+        let len = self.results.len();
+        if len > 0 {
+            self.table_focus.focus(window, cx);
+            self.selection.select_single(0, len);
+            self.sync_cursor_item(None, true, cx);
+        }
     }
 
     fn on_end(&mut self, _: &RowEnd, window: &mut Window, cx: &mut Context<Self>) {
-        if !self.results.is_empty() {
+        let len = self.results.len();
+        if len > 0 {
             self.table_focus.focus(window, cx);
-            self.select_row(self.results.len() - 1, None, cx);
+            self.selection.select_single(len - 1, len);
+            self.sync_cursor_item(None, true, cx);
+        }
+    }
+
+    fn on_select_all(&mut self, _: &SelectAllRows, _: &mut Window, cx: &mut Context<Self>) {
+        let len = self.results.len();
+        if len > 0 {
+            self.selection.select_all(len);
+            self.sync_cursor_item(None, false, cx);
+        }
+    }
+
+    fn on_extend_row_up(&mut self, _: &ExtendRowUp, window: &mut Window, cx: &mut Context<Self>) {
+        self.move_selection(-1, true, window, cx);
+    }
+
+    fn on_extend_row_down(
+        &mut self,
+        _: &ExtendRowDown,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.move_selection(1, true, window, cx);
+    }
+
+    fn on_extend_row_page_up(
+        &mut self,
+        _: &ExtendRowPageUp,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.move_selection(-20, true, window, cx);
+    }
+
+    fn on_extend_row_page_down(
+        &mut self,
+        _: &ExtendRowPageDown,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.move_selection(20, true, window, cx);
+    }
+
+    fn on_extend_row_home(
+        &mut self,
+        _: &ExtendRowHome,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let len = self.results.len();
+        if len > 0 {
+            self.table_focus.focus(window, cx);
+            self.selection.select_range(0, len);
+            self.sync_cursor_item(None, true, cx);
+        }
+    }
+
+    fn on_extend_row_end(
+        &mut self,
+        _: &ExtendRowEnd,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let len = self.results.len();
+        if len > 0 {
+            self.table_focus.focus(window, cx);
+            self.selection.select_range(len - 1, len);
+            self.sync_cursor_item(None, true, cx);
         }
     }
 
     fn on_open_selected(&mut self, _: &OpenSelected, _: &mut Window, cx: &mut Context<Self>) {
-        if let Some(item) = &self.selected_item {
+        let count = self.selection.count(self.results.len());
+        if (1..=MAX_OPEN_AT_ONCE).contains(&count) {
+            for item in self.selected_items(MAX_OPEN_AT_ONCE) {
+                open_item(&item.path);
+                self.state.record_open(&item.path, item.is_dir);
+            }
+        } else if let Some(item) = &self.selected_item {
             open_item(&item.path);
             self.state.record_open(&item.path, item.is_dir);
-            if self.quick_look_open {
-                self.quick_look_open = false;
-                cx.notify();
-            }
+        } else {
+            return;
+        }
+        if self.quick_look_open {
+            self.quick_look_open = false;
+            cx.notify();
         }
     }
 
@@ -547,14 +710,22 @@ impl MainWindow {
     }
 
     fn on_copy_paths(&mut self, _: &CopyPaths, _: &mut Window, _: &mut Context<Self>) {
-        if let Some(item) = &self.selected_item {
-            copy_text_to_clipboard(&item.path.to_string_lossy());
+        let paths = self.selected_paths(MAX_BULK_ITEMS);
+        if paths.is_empty() {
+            return;
         }
+        let joined = paths
+            .iter()
+            .map(|p| p.to_string_lossy().into_owned())
+            .collect::<Vec<_>>()
+            .join("\r\n");
+        copy_text_to_clipboard(&joined);
     }
 
     fn on_copy_files(&mut self, _: &CopyFiles, _: &mut Window, _: &mut Context<Self>) {
-        if let Some(item) = &self.selected_item {
-            copy_files_to_clipboard(std::slice::from_ref(&item.path), false);
+        let paths = self.selected_paths(MAX_BULK_ITEMS);
+        if !paths.is_empty() {
+            copy_files_to_clipboard(&paths, false);
         }
     }
 
@@ -572,14 +743,14 @@ impl MainWindow {
     }
 
     fn delete_selected(&mut self, permanent: bool, cx: &mut Context<Self>) {
-        let Some(item) = &self.selected_item else {
+        let paths = self.selected_paths(MAX_BULK_ITEMS);
+        if paths.is_empty() {
             return;
-        };
-        let path = item.path.clone();
+        }
         cx.spawn(async move |this, cx| {
             let ok = cx
                 .background_executor()
-                .spawn(async move { delete_items(&[path], permanent, true) })
+                .spawn(async move { delete_items(&paths, permanent, true) })
                 .await;
             if ok {
                 let _ = this.update(cx, Self::refresh_search);
@@ -633,6 +804,13 @@ impl MainWindow {
         } else if self.active_dialog != ActiveDialog::None {
             self.active_dialog = ActiveDialog::None;
             cx.notify();
+        } else {
+            let len = self.results.len();
+            if self.selection.count(len) > 1 {
+                let cur = self.selection.cursor().unwrap_or(0);
+                self.selection.select_single(cur, len);
+                self.sync_cursor_item(None, false, cx);
+            }
         }
     }
 
@@ -701,16 +879,26 @@ impl MainWindow {
         if (ev.position.x - origin.x).abs() >= px(6.0)
             || (ev.position.y - origin.y).abs() >= px(6.0)
         {
-            let Some((_, path)) = self.drag_candidate.take() else {
+            let Some((_, row)) = self.drag_candidate.take() else {
                 return;
             };
+            self.collapse_on_mouse_up = None;
+            let len = self.results.len();
+            let paths = if self.selection.is_selected(row, len) {
+                self.selected_paths(MAX_BULK_ITEMS)
+            } else {
+                self.results.resolve_row(row).map_or_else(Vec::new, |i| vec![i.path])
+            };
+            if paths.is_empty() {
+                return;
+            }
             self.dragging = true;
             // Defer entering Windows' modal OLE drag loop until this mouse event returns so
             // AppCell is not mutably borrowed when IDropTarget/WndProc callbacks arrive.
             cx.spawn(async move |this, cx| {
                 #[cfg(windows)]
                 let modal = gpui_windows::begin_modal_drag();
-                let _ = drag_files_out(&[path]);
+                let _ = drag_files_out(&paths);
                 #[cfg(windows)]
                 drop(modal);
                 let _ = this.update(cx, |this, _| {
@@ -769,14 +957,60 @@ fn handle_row_click(
     row: usize,
     item: ResolvedItem,
     pos: Point<Pixels>,
+    modifiers: Modifiers,
     window: &mut Window,
     cx: &mut Context<MainWindow>,
 ) {
     this.table_focus.focus(window, cx);
-    if !this.dragging {
-        this.drag_candidate = Some((pos, item.path.clone()));
+    let len = this.results.len();
+    this.collapse_on_mouse_up = None;
+
+    if modifiers.control && modifiers.shift {
+        this.selection.add_range(row, len);
+        if !this.dragging && this.selection.is_selected(row, len) {
+            this.drag_candidate = Some((pos, row));
+        }
+        this.sync_cursor_item(Some(item), false, cx);
+        return;
     }
-    this.select_row(row, Some(item), cx);
+
+    if modifiers.shift {
+        this.selection.select_range(row, len);
+        if !this.dragging {
+            this.drag_candidate = Some((pos, row));
+        }
+        this.sync_cursor_item(Some(item), false, cx);
+        return;
+    }
+
+    if modifiers.control {
+        let now_selected = this.selection.toggle(row, len);
+        if !this.dragging && now_selected {
+            this.drag_candidate = Some((pos, row));
+        } else {
+            this.drag_candidate = None;
+        }
+        this.sync_cursor_item(Some(item), false, cx);
+        return;
+    }
+
+    if this.selection.count(len) > 1 && this.selection.is_selected(row, len) {
+        // Keep the full multi-selection intact while pressed so dragging drags all selected items;
+        // if released without dragging, `on_mouse_up` collapses selection to `row`.
+        this.collapse_on_mouse_up = Some(row);
+        this.selection.set_cursor_only(row, len);
+        if !this.dragging {
+            this.drag_candidate = Some((pos, row));
+        }
+        this.sync_cursor_item(Some(item), false, cx);
+        return;
+    }
+
+    this.selection.select_single(row, len);
+    if !this.dragging {
+        this.drag_candidate = Some((pos, row));
+    }
+    this.sync_cursor_item(Some(item), false, cx);
 }
 
 fn handle_row_double_click(
@@ -787,7 +1021,10 @@ fn handle_row_double_click(
     cx: &mut Context<MainWindow>,
 ) {
     this.drag_candidate = None;
-    this.select_row(row, Some(item.clone()), cx);
+    this.collapse_on_mouse_up = None;
+    let len = this.results.len();
+    this.selection.select_single(row, len);
+    this.sync_cursor_item(Some(item.clone()), false, cx);
     open_item(&item.path);
     this.state.record_open(&item.path, item.is_dir);
 }
@@ -801,8 +1038,23 @@ fn handle_row_right_click(
     cx: &mut Context<MainWindow>,
 ) {
     this.table_focus.focus(window, cx);
-    this.select_row(row, Some(item.clone()), cx);
-    show_shell_context_menu(vec![item.path], None, extended);
+    this.collapse_on_mouse_up = None;
+    let len = this.results.len();
+    let paths = if this.selection.is_selected(row, len) {
+        this.selection.set_cursor_only(row, len);
+        this.sync_cursor_item(Some(item.clone()), false, cx);
+        let selected = this.selected_paths(256);
+        if selected.is_empty() {
+            vec![item.path]
+        } else {
+            selected
+        }
+    } else {
+        this.selection.select_single(row, len);
+        this.sync_cursor_item(Some(item.clone()), false, cx);
+        vec![item.path]
+    };
+    show_shell_context_menu(paths, None, extended);
 }
 
 impl Focusable for MainWindow {
@@ -869,7 +1121,7 @@ impl Render for MainWindow {
 
         let results_clone = self.results.clone();
         let parsed_clone = self.parsed_query.clone();
-        let selected_row = self.selected_row;
+        let selection_clone = self.selection.clone();
         let show_folder_sizes = settings.show_folder_sizes;
         let state_for_rows = Arc::clone(&self.state);
         let widths_for_rows = widths.clone();
@@ -889,7 +1141,7 @@ impl Render for MainWindow {
                     &results_clone,
                     parsed_clone.as_ref(),
                     &widths_for_rows,
-                    selected_row,
+                    &selection_clone,
                     show_folder_sizes,
                     table_focused,
                     range,
@@ -940,7 +1192,7 @@ impl Render for MainWindow {
                     &self.state,
                     item,
                     &preview_data,
-                    self.selected_row.unwrap_or(0),
+                    self.selection.cursor().unwrap_or(0),
                     total_matches,
                     self.quick_look_zoom,
                     cx,
@@ -966,6 +1218,22 @@ impl Render for MainWindow {
             }
         };
 
+        let selected_count = self.selection.count(total_matches);
+        let multi_status = (selected_count > 1).then(|| {
+            let total_size_str = if selected_count <= 2_000 {
+                let total_bytes: u64 = self
+                    .selected_items(2_000)
+                    .iter()
+                    .filter(|i| !i.is_dir)
+                    .map(|i| i.size)
+                    .sum();
+                Some(crate::windows::format_size(total_bytes))
+            } else {
+                None
+            };
+            i18n::fmt_selected_summary(selected_count, total_size_str.as_deref())
+        });
+
         let (ver_label, ver_color) = match self.state.update_status() {
             UpdateStatus::Available(info) => (format!("⬆ v{}", info.version), theme::accent()),
             _ => (format!("v{}", build_info::VERSION), theme::text_muted()),
@@ -989,6 +1257,13 @@ impl Render for MainWindow {
             .on_action(cx.listener(Self::on_page_down))
             .on_action(cx.listener(Self::on_home))
             .on_action(cx.listener(Self::on_end))
+            .on_action(cx.listener(Self::on_select_all))
+            .on_action(cx.listener(Self::on_extend_row_up))
+            .on_action(cx.listener(Self::on_extend_row_down))
+            .on_action(cx.listener(Self::on_extend_row_page_up))
+            .on_action(cx.listener(Self::on_extend_row_page_down))
+            .on_action(cx.listener(Self::on_extend_row_home))
+            .on_action(cx.listener(Self::on_extend_row_end))
             .on_action(cx.listener(Self::on_open_selected))
             .on_action(cx.listener(Self::on_reveal_selected))
             .on_action(cx.listener(Self::on_copy_paths))
@@ -1008,14 +1283,20 @@ impl Render for MainWindow {
             .on_mouse_move(cx.listener(Self::on_window_mouse_move))
             .on_mouse_up(
                 MouseButton::Left,
-                cx.listener(|this, _, _, _| {
+                cx.listener(|this, _, _, cx| {
                     this.drag_candidate = None;
+                    if let Some(row) = this.collapse_on_mouse_up.take() {
+                        let len = this.results.len();
+                        this.selection.select_single(row, len);
+                        this.sync_cursor_item(None, false, cx);
+                    }
                 }),
             )
             .on_mouse_up_out(
                 MouseButton::Left,
                 cx.listener(|this, _, _, _| {
                     this.drag_candidate = None;
+                    this.collapse_on_mouse_up = None;
                 }),
             )
             // Search & action bar
@@ -1164,18 +1445,23 @@ impl Render for MainWindow {
                             .gap(px(12.0))
                             .child(i18n::fmt_objects_summary(total_matches, &indexed_str))
                             .child(format!("{:.1} ms", self.last_elapsed_ms))
-                            .when_some(self.selected_item.as_ref(), |d, it| {
-                                let p = it.path.clone();
-                                d.child(
-                                    div()
-                                        .id("status-term")
-                                        .cursor(gpui::CursorStyle::PointingHand)
-                                        .hover(|s| s.text_color(theme::accent()))
-                                        .on_click(move |_, _, _| {
-                                            open_terminal(&p);
-                                        })
-                                        .child(format!("▸ {}", it.path.display())),
-                                )
+                            .when_some(multi_status, |d, summary| {
+                                d.child(div().text_color(theme::accent()).child(summary))
+                            })
+                            .when(selected_count <= 1, |d| {
+                                d.when_some(self.selected_item.as_ref(), |d, it| {
+                                    let p = it.path.clone();
+                                    d.child(
+                                        div()
+                                            .id("status-term")
+                                            .cursor(gpui::CursorStyle::PointingHand)
+                                            .hover(|s| s.text_color(theme::accent()))
+                                            .on_click(move |_, _, _| {
+                                                open_terminal(&p);
+                                            })
+                                            .child(format!("▸ {}", it.path.display())),
+                                    )
+                                })
                             }),
                     )
                     .child(

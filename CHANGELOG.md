@@ -2,6 +2,14 @@
 
 All notable changes to EverySearch are documented in this file.
 
+## [0.4.7] - 2026-12-08
+
+### Added
+- **Explorer-Style File Multi-Selection (`文件多选支持`)**:
+  - Added `RowSelection` (O(1)-memory interval + XOR toggle set supporting millions of virtualized rows) with `Ctrl+Click`, `Shift+Click`, `Ctrl+Shift+Click`, `Ctrl+A` (scoped to result table), `Shift+Up/Down/PageUp/PageDown/Home/End`, and `Escape` collapse-to-single.
+  - Preserved multi-selection on press when clicking an already-selected item so dragging drags **all selected files** (`drag_files_out`), while clicking without dragging collapses selection.
+  - Enabled batch `Ctrl+C` (multiline paths), `Ctrl+Shift+C` (`CF_HDROP` multi-file copy), `Delete` / `Shift+Delete` batch trash/delete, `Enter` multi-open (up to 15 items), multi-folder native Shell right-click context menu (`SHCreateShellItemArrayFromIDLists`), cursor indicator inside multi-selection, and status bar selection count & combined size summary.
+
 ## [0.4.6] - 2026-12-08
 
 ### Fixed

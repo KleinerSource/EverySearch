@@ -341,7 +341,7 @@ const EN: Strings = Strings {
     btn_clear_all: "Clear All",
 
     sec_shortcut_ref: "Built-in Keyboard Shortcuts",
-    shortcut_ref_lines: "Space: Quick Look  ·  Ctrl+F / Ctrl+L: Focus search  ·  Enter: Open  ·  Ctrl+Enter: Reveal in Explorer\nCtrl+C: Copy path  ·  Ctrl+Shift+C: Copy file  ·  F5: Rebuild index  ·  Ctrl+± / 0: Preview zoom",
+    shortcut_ref_lines: "Space: Quick Look  ·  Ctrl+F / Ctrl+L: Focus search  ·  Ctrl/Shift+Click · Ctrl+A: Multi-select\nEnter: Open  ·  Ctrl+Enter: Reveal in Explorer  ·  Ctrl+C: Copy path(s)  ·  Ctrl+Shift+C: Copy file(s)\nF5: Rebuild index  ·  Ctrl+± / 0: Preview zoom",
 
     sec_behavior: "Indexing, Appearance & Language",
     toggle_skip_build: "Skip Build Dirs (target/node_modules)",
@@ -500,7 +500,7 @@ const ZH_CN: Strings = Strings {
     btn_clear_all: "清空",
 
     sec_shortcut_ref: "内置快捷键一览",
-    shortcut_ref_lines: "空格：快速预览  ·  Ctrl+F / Ctrl+L：聚焦搜索框  ·  Enter：打开  ·  Ctrl+Enter：定位目录\nCtrl+C：复制路径  ·  Ctrl+Shift+C：复制文件  ·  F5：重建索引  ·  Ctrl+± / 0：缩放预览",
+    shortcut_ref_lines: "空格：快速预览  ·  Ctrl+F / Ctrl+L：聚焦搜索框  ·  Ctrl/Shift+点击 · Ctrl+A：多选\nEnter：打开  ·  Ctrl+Enter：定位目录  ·  Ctrl+C：复制路径  ·  Ctrl+Shift+C：复制文件\nF5：重建索引  ·  Ctrl+± / 0：缩放预览",
 
     sec_behavior: "索引、外观与界面语言",
     toggle_skip_build: "跳过构建缓存目录 (target/node_modules)",
@@ -617,6 +617,19 @@ pub(crate) fn fmt_indexed(count: usize) -> String {
     match active() {
         ResolvedLang::En => format!("{count} indexed"),
         ResolvedLang::ZhCn => format!("已索引 {count} 项"),
+    }
+}
+
+pub(crate) fn fmt_selected_summary(count: usize, total_size: Option<&str>) -> String {
+    match active() {
+        ResolvedLang::En => match total_size {
+            Some(sz) => format!("{count} selected ({sz})"),
+            None => format!("{count} selected"),
+        },
+        ResolvedLang::ZhCn => match total_size {
+            Some(sz) => format!("已选择 {count} 个对象（{sz}）"),
+            None => format!("已选择 {count} 个对象"),
+        },
     }
 }
 
@@ -764,7 +777,10 @@ pub(crate) fn fmt_hk_active(label: &str) -> String {
 
 #[cfg(test)]
 mod tests {
-    use super::{Language, ResolvedLang, apply_language, builtin_filter_label, resolve};
+    use super::{
+        Language, ResolvedLang, apply_language, builtin_filter_label, fmt_selected_summary,
+        resolve,
+    };
 
     #[test]
     fn explicit_language_resolution_and_labels_work() {
@@ -775,8 +791,15 @@ mod tests {
         assert_eq!(builtin_filter_label("all", "Everything"), "全部");
         assert_eq!(builtin_filter_label("picture", "Picture"), "图片");
         assert_eq!(builtin_filter_label("custom-1", "My Filter"), "My Filter");
+        assert_eq!(
+            fmt_selected_summary(3, Some("1.5 MB")),
+            "已选择 3 个对象（1.5 MB）"
+        );
+        assert_eq!(fmt_selected_summary(5000, None), "已选择 5000 个对象");
 
         apply_language(Language::En);
         assert_eq!(builtin_filter_label("all", "Everything"), "Everything");
+        assert_eq!(fmt_selected_summary(3, Some("1.5 MB")), "3 selected (1.5 MB)");
+        assert_eq!(fmt_selected_summary(5000, None), "5000 selected");
     }
 }

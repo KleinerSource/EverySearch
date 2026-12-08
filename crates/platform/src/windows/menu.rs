@@ -11,8 +11,9 @@ use windows::Win32::System::Com::{
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows::Win32::UI::Shell::Common::ITEMIDLIST;
 use windows::Win32::UI::Shell::{
-    CMF_EXPLORE, CMF_EXTENDEDVERBS, CMF_NORMAL, CMINVOKECOMMANDINFOEX, IContextMenu,
-    IShellFolder, SHBindToParent, SHParseDisplayName,
+    BHID_SFUIObject, CMF_EXPLORE, CMF_EXTENDEDVERBS, CMF_NORMAL, CMINVOKECOMMANDINFOEX,
+    IContextMenu, IShellFolder, IShellItemArray, SHBindToParent,
+    SHCreateShellItemArrayFromIDLists, SHParseDisplayName,
 };
 use windows::Win32::UI::WindowsAndMessaging::{
     CreatePopupMenu, CreateWindowExW, DefWindowProcW, DestroyMenu, DestroyWindow,
@@ -104,52 +105,73 @@ fn run_menu_for_paths(
     pt: POINT,
     extended: bool,
 ) -> Option<()> {
-    let first = paths.first()?;
-    let w_first = wide(first.as_os_str());
-    let mut full_pidls: Vec<*mut ITEMIDLIST> = Vec::with_capacity(paths.len());
+    const MAX_MENU_ITEMS: usize = 256;
 
-    // Bind parent folder from the first item (typical when selecting in same folder, or single item).
-    let mut first_pidl: *mut ITEMIDLIST = null_mut();
-    // SAFETY: `w_first` is NUL-terminated.
-    unsafe { SHParseDisplayName(PCWSTR(w_first.as_ptr()), None, &raw mut first_pidl, 0, None) }
-        .ok()?;
-    if first_pidl.is_null() {
-        return None;
-    }
-    full_pidls.push(first_pidl);
-
-    let mut child_pidl: *mut ITEMIDLIST = null_mut();
-    // SAFETY: `first_pidl` is valid; `child_pidl` points inside `first_pidl`.
-    let folder: IShellFolder =
-        unsafe { SHBindToParent(first_pidl.cast_const(), Some(&raw mut child_pidl)) }.ok()?;
-
-    let mut rel_pidls: Vec<*const ITEMIDLIST> = vec![child_pidl.cast_const()];
-
-    // Additional items in the same parent folder.
-    let first_parent = first.parent();
-    for p in paths.iter().skip(1) {
-        if p.parent() != first_parent {
-            continue;
+    struct PidlList(Vec<*mut ITEMIDLIST>);
+    impl Drop for PidlList {
+        fn drop(&mut self) {
+            for &pidl in &self.0 {
+                // SAFETY: each PIDL in `PidlList` was returned by `SHParseDisplayName`.
+                unsafe { CoTaskMemFree(Some(pidl.cast_const().cast())) };
+            }
         }
+    }
+
+    let first = paths.first()?;
+    let first_parent = first.parent();
+    let capped: Vec<&PathBuf> = paths.iter().take(MAX_MENU_ITEMS).collect();
+    let same_parent = capped.iter().all(|p| p.parent() == first_parent);
+
+    let mut full_pidls = PidlList(Vec::with_capacity(capped.len()));
+    for p in &capped {
         let wp = wide(p.as_os_str());
         let mut pidl: *mut ITEMIDLIST = null_mut();
-        // SAFETY: `wp` is NUL-terminated.
+        // SAFETY: `wp` is NUL-terminated; `pidl` is stored in `full_pidls` and freed on drop.
         if unsafe { SHParseDisplayName(PCWSTR(wp.as_ptr()), None, &raw mut pidl, 0, None) }.is_ok()
             && !pidl.is_null()
         {
+            full_pidls.0.push(pidl);
+        }
+    }
+    let first_pidl = *full_pidls.0.first()?;
+
+    let single_folder_menu = || -> Option<IContextMenu> {
+        let mut child_pidl: *mut ITEMIDLIST = null_mut();
+        // SAFETY: `first_pidl` is valid; `child_pidl` borrows its final segment.
+        let folder: IShellFolder =
+            unsafe { SHBindToParent(first_pidl.cast_const(), Some(&raw mut child_pidl)) }.ok()?;
+        let mut rel_pidls = vec![child_pidl.cast_const()];
+        for &pidl in full_pidls.0.iter().skip(1) {
             let mut rel: *mut ITEMIDLIST = null_mut();
-            // SAFETY: queries relative child pointer inside `pidl`.
+            // SAFETY: `pidl` is a valid full ITEMIDLIST alive inside `full_pidls`.
             if unsafe { SHBindToParent::<IShellFolder>(pidl.cast_const(), Some(&raw mut rel)) }
                 .is_ok()
+                && !rel.is_null()
             {
                 rel_pidls.push(rel.cast_const());
             }
-            full_pidls.push(pidl);
         }
-    }
+        // SAFETY: creates the IContextMenu interface for `rel_pidls` within `folder`.
+        unsafe { folder.GetUIObjectOf(hwnd, &rel_pidls, None) }.ok()
+    };
 
-    // SAFETY: creates the IContextMenu interface for `rel_pidls`.
-    let ctx: IContextMenu = unsafe { folder.GetUIObjectOf(hwnd, &rel_pidls, None) }.ok()?;
+    let ctx: IContextMenu = if same_parent || full_pidls.0.len() <= 1 {
+        single_folder_menu()?
+    } else {
+        let const_pidls: Vec<*const ITEMIDLIST> =
+            full_pidls.0.iter().map(|p| p.cast_const()).collect();
+        // SAFETY: `const_pidls` points to valid PIDLs kept alive inside `full_pidls`.
+        let array_res: windows::core::Result<IShellItemArray> =
+            unsafe { SHCreateShellItemArrayFromIDLists(&const_pidls) };
+        let bound = array_res.ok().and_then(|arr| {
+            // SAFETY: binds standard Shell UI context menu handler for the multi-folder item array.
+            unsafe { arr.BindToHandler::<_, IContextMenu>(None, &BHID_SFUIObject) }.ok()
+        });
+        match bound {
+            Some(menu_iface) => menu_iface,
+            None => single_folder_menu()?,
+        }
+    };
 
     // SAFETY: creates popup menu destroyed below.
     let menu = unsafe { CreatePopupMenu() }.ok()?;
@@ -194,10 +216,6 @@ fn run_menu_for_paths(
 
     // SAFETY: destroys popup menu.
     let _ = unsafe { DestroyMenu(menu) };
-    for pidl in full_pidls {
-        // SAFETY: each pidl was allocated by SHParseDisplayName.
-        unsafe { CoTaskMemFree(Some(pidl.cast_const().cast())) };
-    }
     Some(())
 }
 
