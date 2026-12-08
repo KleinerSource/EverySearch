@@ -2,6 +2,13 @@
 
 All notable changes to EverySearch are documented in this file.
 
+## [0.4.8] - 2026-12-08
+
+### Added
+- **Mouse Marquee Box Selection (`鼠标框选`)**:
+  - Dragging with the left mouse button from empty list space below rows, right of columns, or non-Name columns of unselected rows now draws a translucent selection box (`marquee_fill`) and selects all intersected rows in real time, while Name columns and already-selected rows continue initiating OLE file drag-out.
+  - Added `Ctrl+Marquee` additive box selection (restoring the pre-drag base selection when shrinking), smooth vertical edge auto-scrolling (`33ms` loop when dragging past the top or bottom of the result list), and `Escape` cancellation restoring the prior selection.
+
 ## [0.4.7] - 2026-12-08
 
 ### Added

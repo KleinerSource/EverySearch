@@ -168,6 +168,11 @@ pub fn row_selected_inactive() -> Hsla {
     pick(0x00000014, 0xffffff18)
 }
 
+/// Translucent marquee box selection fill.
+pub fn marquee_fill() -> Hsla {
+    pick(0x1f6feb26, 0x4c8ef733)
+}
+
 /// Text selection highlight inside inputs.
 pub fn text_selection() -> Hsla {
     pick(0x1f6feb33, 0x4c8ef740)

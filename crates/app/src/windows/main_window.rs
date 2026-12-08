@@ -1,11 +1,13 @@
 //! Classic Everything-style Main Window: search bar, modifier pills, filter & bookmark bars,
 //! virtualized multi-column result table, collapsible preview pane, status bar, and modal dialogs.
 
+use std::cell::Cell;
 use std::ops::Range;
 use std::path::PathBuf;
+use std::rc::Rc;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
-use std::time::Instant;
+use std::time::{Duration, Instant};
 
 use everysearch_engine::{
     BookmarkDef, MultiResultSet, OrPrecedence, ParsedQuery, QueryModifiers, ResolvedItem,
@@ -21,11 +23,12 @@ use everysearch_platform::windows::shell::{
 };
 use everysearch_ui::components::{action_button, pill_toggle, status_pill};
 use everysearch_ui::text_input::{InputEvent, TextInput};
-use everysearch_ui::theme::{self, ThemeMode, UiFont as _, apply_mode};
+use everysearch_ui::theme::{self, TABLE_ROW_H, ThemeMode, UiFont as _, apply_mode};
 use gpui::{
-    App, Context, Entity, FocusHandle, Focusable, KeyBinding, KeyDownEvent, Modifiers, MouseButton,
-    MouseMoveEvent, Pixels, Point, Render, ScrollStrategy, Styled as _, Subscription,
-    UniformListScrollHandle, Window, actions, div, prelude::*, px, uniform_list,
+    AnyElement, App, Bounds, Context, DispatchPhase, Entity, FocusHandle, Focusable, KeyBinding,
+    KeyDownEvent, Modifiers, MouseButton, MouseDownEvent, MouseMoveEvent, MouseUpEvent, Pixels,
+    Point, Render, ScrollStrategy, Styled as _, Subscription, UniformListScrollHandle, Window,
+    actions, canvas, div, point, prelude::*, px, uniform_list,
 };
 
 use crate::build_info;
@@ -39,10 +42,22 @@ use crate::windows::dialogs::{
 };
 use crate::windows::preview_pane::render_preview_pane;
 use crate::windows::quick_look::render_quick_look_overlay;
-use crate::windows::result_table::{RowCallbacks, RowSelection, render_header, render_rows};
+use crate::windows::result_table::{
+    RowCallbacks, RowSelection, marquee_row_range, render_header, render_rows,
+};
 
 const MAX_BULK_ITEMS: usize = 10_000;
 const MAX_OPEN_AT_ONCE: usize = 15;
+const EDGE_SCROLL_FACTOR: f32 = 0.5;
+
+struct MarqueeState {
+    start_content: Point<Pixels>,
+    current_window: Point<Pixels>,
+    base_selection: RowSelection,
+    additive: bool,
+    dragging: bool,
+    autoscroll_active: bool,
+}
 
 actions!(
     main_window,
@@ -175,6 +190,9 @@ pub(crate) struct MainWindow {
     drag_candidate: Option<(Point<Pixels>, usize)>,
     collapse_on_mouse_up: Option<usize>,
     dragging: bool,
+    list_bounds: Rc<Cell<Bounds<Pixels>>>,
+    marquee: Option<MarqueeState>,
+    row_press_handled: bool,
     search_gen: Arc<AtomicU64>,
     cancel_search: Arc<AtomicBool>,
     _subs: Vec<Subscription>,
@@ -240,6 +258,9 @@ impl MainWindow {
             drag_candidate: None,
             collapse_on_mouse_up: None,
             dragging: false,
+            list_bounds: Rc::new(Cell::new(Bounds::default())),
+            marquee: None,
+            row_press_handled: false,
             search_gen: Arc::new(AtomicU64::new(0)),
             cancel_search: Arc::new(AtomicBool::new(false)),
             _subs: vec![sub_input],
@@ -358,6 +379,7 @@ impl MainWindow {
                 if total == 0 {
                     win.selection.clear();
                     win.selected_item = None;
+                    win.marquee = None;
                 } else {
                     if query_changed || win.selection.count(total) == 0 {
                         win.selection.select_single(0, total);
@@ -795,6 +817,9 @@ impl MainWindow {
     }
 
     fn on_dismiss_overlay(&mut self, _: &DismissOverlay, _: &mut Window, cx: &mut Context<Self>) {
+        if self.cancel_marquee(cx) {
+            return;
+        }
         if self.dialogs.recording_hotkey.is_some() {
             dialogs::stop_hotkey_recording(self, true);
             cx.notify();
@@ -863,12 +888,267 @@ impl MainWindow {
         self.reset_quick_look_zoom(cx);
     }
 
+    fn list_scroll_offset(&self) -> Point<Pixels> {
+        self.scroll.0.borrow().base_handle.offset()
+    }
+
+    fn start_marquee(
+        &mut self,
+        pos: Point<Pixels>,
+        base_selection: RowSelection,
+        additive: bool,
+    ) {
+        let origin = self.list_bounds.get().origin;
+        let offset = self.list_scroll_offset();
+        self.marquee = Some(MarqueeState {
+            start_content: pos - origin - offset,
+            current_window: pos,
+            base_selection,
+            additive,
+            dragging: false,
+            autoscroll_active: false,
+        });
+    }
+
+    fn on_list_viewport_mouse_down(
+        &mut self,
+        ev: &MouseDownEvent,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if std::mem::take(&mut self.row_press_handled)
+            || self.dragging
+            || self.active_dialog != ActiveDialog::None
+            || self.quick_look_open
+            || self.results.is_empty()
+        {
+            return;
+        }
+        self.table_focus.focus(window, cx);
+        self.drag_candidate = None;
+        self.collapse_on_mouse_up = None;
+        let additive = ev.modifiers.control;
+        let base = if additive {
+            self.selection.clone()
+        } else {
+            self.selection.clear();
+            self.selected_item = None;
+            RowSelection::default()
+        };
+        self.start_marquee(ev.position, base, additive);
+        cx.notify();
+    }
+
+    fn marquee_move(&mut self, position: Point<Pixels>, cx: &mut Context<Self>) {
+        let handle = self.scroll.0.borrow().base_handle.clone();
+        let offset = handle.offset();
+        let view = self.list_bounds.get();
+        let Some(marquee) = self.marquee.as_mut() else {
+            return;
+        };
+        marquee.current_window = position;
+        let start_win = marquee.start_content + view.origin + offset;
+        if !marquee.dragging
+            && (position.x - start_win.x).abs() < px(6.0)
+            && (position.y - start_win.y).abs() < px(6.0)
+        {
+            return;
+        }
+        marquee.dragging = true;
+        let over = if position.y > view.bottom() {
+            position.y - view.bottom()
+        } else if position.y < view.top() {
+            position.y - view.top()
+        } else {
+            px(0.0)
+        };
+        if over != px(0.0) {
+            let max_y = handle.max_offset().y;
+            let next_y = (offset.y - over * EDGE_SCROLL_FACTOR)
+                .min(px(0.0))
+                .max(-max_y);
+            handle.set_offset(point(offset.x, next_y));
+        }
+        self.apply_marquee(cx);
+        if over != px(0.0) {
+            self.ensure_marquee_autoscroll(cx);
+        }
+    }
+
+    fn ensure_marquee_autoscroll(&mut self, cx: &mut Context<Self>) {
+        let Some(marquee) = self.marquee.as_mut() else {
+            return;
+        };
+        if marquee.autoscroll_active {
+            return;
+        }
+        marquee.autoscroll_active = true;
+        cx.spawn(async move |this, cx| {
+            loop {
+                cx.background_executor()
+                    .timer(Duration::from_millis(33))
+                    .await;
+                let keep_going = this
+                    .update(cx, Self::tick_marquee_autoscroll)
+                    .unwrap_or(false);
+                if !keep_going {
+                    break;
+                }
+            }
+        })
+        .detach();
+    }
+
+    fn tick_marquee_autoscroll(&mut self, cx: &mut Context<Self>) -> bool {
+        let Some(marquee) = self.marquee.as_mut().filter(|m| m.dragging) else {
+            if let Some(m) = self.marquee.as_mut() {
+                m.autoscroll_active = false;
+            }
+            return false;
+        };
+        let view = self.list_bounds.get();
+        let pos_y = marquee.current_window.y;
+        let over = if pos_y > view.bottom() {
+            pos_y - view.bottom()
+        } else if pos_y < view.top() {
+            pos_y - view.top()
+        } else {
+            marquee.autoscroll_active = false;
+            return false;
+        };
+        let handle = self.scroll.0.borrow().base_handle.clone();
+        let offset = handle.offset();
+        let max_y = handle.max_offset().y;
+        let next_y = (offset.y - over * EDGE_SCROLL_FACTOR)
+            .min(px(0.0))
+            .max(-max_y);
+        if (next_y - offset.y).abs() < px(0.5) {
+            if let Some(m) = self.marquee.as_mut() {
+                m.autoscroll_active = false;
+            }
+            return false;
+        }
+        handle.set_offset(point(offset.x, next_y));
+        self.apply_marquee(cx);
+        true
+    }
+
+    fn apply_marquee(&mut self, cx: &mut Context<Self>) {
+        let Some(marquee) = &self.marquee else {
+            return;
+        };
+        let len = self.results.len();
+        let view = self.list_bounds.get();
+        let offset = self.list_scroll_offset();
+        let start_y = marquee.start_content.y.as_f32();
+        let cur_y = (marquee.current_window.y - view.origin.y - offset.y).as_f32();
+        let additive = marquee.additive;
+        let base_selection = marquee.base_selection.clone();
+
+        if let Some((first, last)) = marquee_row_range(start_y, cur_y, TABLE_ROW_H, len) {
+            let cursor = if cur_y >= start_y { last } else { first };
+            if additive {
+                self.selection =
+                    base_selection.with_added_inclusive_range(first, last, cursor, len);
+            } else {
+                self.selection.set_inclusive_range(first, last, cursor, len);
+            }
+        } else if additive {
+            self.selection = base_selection;
+        } else {
+            self.selection.clear();
+        }
+        self.sync_cursor_item(None, false, cx);
+    }
+
+    fn marquee_end(&mut self, cx: &mut Context<Self>) {
+        if self.marquee.take().is_some() {
+            cx.notify();
+        }
+    }
+
+    fn cancel_marquee(&mut self, cx: &mut Context<Self>) -> bool {
+        if let Some(m) = self.marquee.take() {
+            self.selection = m.base_selection;
+            self.sync_cursor_item(None, false, cx);
+            return true;
+        }
+        false
+    }
+
+    fn render_marquee_overlay(&self, cx: &mut Context<Self>) -> Vec<AnyElement> {
+        let bounds = Rc::clone(&self.list_bounds);
+        let active = self.marquee.is_some();
+        let this = cx.entity();
+        let capture = canvas(
+            move |b, _, _| bounds.set(b),
+            move |_, (), window, _| {
+                if !active {
+                    return;
+                }
+                let target = this.clone();
+                window.on_mouse_event(move |e: &MouseMoveEvent, phase, _, cx| {
+                    if phase == DispatchPhase::Bubble {
+                        target.update(cx, |this, cx| {
+                            if e.pressed_button == Some(MouseButton::Left) {
+                                this.marquee_move(e.position, cx);
+                            } else {
+                                this.marquee_end(cx);
+                            }
+                        });
+                    }
+                });
+                let target = this;
+                window.on_mouse_event(move |_: &MouseUpEvent, phase, _, cx| {
+                    if phase == DispatchPhase::Bubble {
+                        target.update(cx, Self::marquee_end);
+                    }
+                });
+            },
+        )
+        .absolute()
+        .inset_0()
+        .into_any_element();
+
+        let mut out = vec![capture];
+        if let Some(marquee) = self.marquee.as_ref().filter(|m| m.dragging) {
+            let view = self.list_bounds.get();
+            let offset = self.list_scroll_offset();
+            let start = marquee.start_content + offset;
+            let end = marquee.current_window - view.origin;
+            let x0 = start.x.min(end.x).clamp(px(0.0), view.size.width);
+            let x1 = start.x.max(end.x).clamp(px(0.0), view.size.width);
+            let y0 = start.y.min(end.y).clamp(px(0.0), view.size.height);
+            let y1 = start.y.max(end.y).clamp(px(0.0), view.size.height);
+            let w = (x1 - x0).max(px(0.0));
+            let h = (y1 - y0).max(px(0.0));
+            out.push(
+                div()
+                    .absolute()
+                    .left(x0)
+                    .top(y0)
+                    .w(w)
+                    .h(h)
+                    .rounded(px(2.0))
+                    .bg(theme::marquee_fill())
+                    .border_1()
+                    .border_color(theme::accent())
+                    .into_any_element(),
+            );
+        }
+        out
+    }
+
     fn on_window_mouse_move(
         &mut self,
         ev: &MouseMoveEvent,
         _: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        if self.marquee.is_some() {
+            self.drag_candidate = None;
+            return;
+        }
         if self.dragging || ev.pressed_button != Some(MouseButton::Left) {
             self.drag_candidate = None;
             return;
@@ -962,8 +1242,32 @@ fn handle_row_click(
     cx: &mut Context<MainWindow>,
 ) {
     this.table_focus.focus(window, cx);
+    this.row_press_handled = true;
     let len = this.results.len();
     this.collapse_on_mouse_up = None;
+
+    let local_x = pos.x - this.list_bounds.get().origin.x;
+    let cols = this.state.settings.read().columns.clone();
+    let total_cols_w = px(cols.name + cols.path + cols.extension + cols.size + cols.date_modified);
+    let name_w = px(cols.name);
+
+    // Pressing past the rightmost column behaves like pressing empty viewport space: arm marquee.
+    if local_x > total_cols_w && !modifiers.shift {
+        this.drag_candidate = None;
+        let additive = modifiers.control;
+        let base = if additive {
+            this.selection.clone()
+        } else {
+            this.selection.clear();
+            this.selected_item = None;
+            RowSelection::default()
+        };
+        if !this.dragging {
+            this.start_marquee(pos, base, additive);
+        }
+        cx.notify();
+        return;
+    }
 
     if modifiers.control && modifiers.shift {
         this.selection.add_range(row, len);
@@ -984,8 +1288,12 @@ fn handle_row_click(
     }
 
     if modifiers.control {
+        let base_before = this.selection.clone();
         let now_selected = this.selection.toggle(row, len);
-        if !this.dragging && now_selected {
+        if !this.dragging && local_x > name_w {
+            this.drag_candidate = None;
+            this.start_marquee(pos, base_before, true);
+        } else if !this.dragging && now_selected {
             this.drag_candidate = Some((pos, row));
         } else {
             this.drag_candidate = None;
@@ -1006,8 +1314,14 @@ fn handle_row_click(
         return;
     }
 
+    let was_selected = this.selection.is_selected(row, len);
     this.selection.select_single(row, len);
-    if !this.dragging {
+    if !was_selected && local_x > name_w && !this.dragging {
+        // Pressing on a non-Name column of an unselected row arms marquee box selection while
+        // still treating a click-without-drag as selecting `row`.
+        this.drag_candidate = None;
+        this.start_marquee(pos, RowSelection::default(), false);
+    } else if !this.dragging {
         this.drag_candidate = Some((pos, row));
     }
     this.sync_cursor_item(Some(item), false, cx);
@@ -1020,6 +1334,8 @@ fn handle_row_double_click(
     _: &mut Window,
     cx: &mut Context<MainWindow>,
 ) {
+    this.row_press_handled = true;
+    this.marquee = None;
     this.drag_candidate = None;
     this.collapse_on_mouse_up = None;
     let len = this.results.len();
@@ -1038,6 +1354,8 @@ fn handle_row_right_click(
     cx: &mut Context<MainWindow>,
 ) {
     this.table_focus.focus(window, cx);
+    this.row_press_handled = true;
+    this.marquee = None;
     this.collapse_on_mouse_up = None;
     let len = this.results.len();
     let paths = if this.selection.is_selected(row, len) {
@@ -1151,7 +1469,7 @@ impl Render for MainWindow {
             }),
         )
         .track_scroll(&self.scroll)
-        .flex_1();
+        .size_full();
 
         let (live_label, live_color) = if let Some(n) = status.scanning {
             (i18n::fmt_scanning(n), theme::warning())
@@ -1421,7 +1739,22 @@ impl Render for MainWindow {
                                         .child(s.empty_results),
                                 )
                             })
-                            .when(total_matches > 0, |d| d.child(list)),
+                            .when(total_matches > 0, |d| {
+                                d.child(
+                                    div()
+                                        .id("result-list-viewport")
+                                        .relative()
+                                        .flex_1()
+                                        .min_h_0()
+                                        .overflow_hidden()
+                                        .on_mouse_down(
+                                            MouseButton::Left,
+                                            cx.listener(Self::on_list_viewport_mouse_down),
+                                        )
+                                        .child(list)
+                                        .children(self.render_marquee_overlay(cx)),
+                                )
+                            }),
                     )
                     .when_some(preview_panel, gpui::ParentElement::child),
             )

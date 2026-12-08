@@ -219,7 +219,51 @@ impl RowSelection {
         let (lo, hi) = if a <= t { (a, t) } else { (t, a) };
         self.anchor = Some(a);
         self.cursor = Some(t);
+        self.merge_interval(lo, hi);
+    }
 
+    pub(crate) fn set_inclusive_range(
+        &mut self,
+        first: usize,
+        last: usize,
+        cursor: usize,
+        len: usize,
+    ) {
+        if len == 0 {
+            self.clear();
+            return;
+        }
+        let f = first.min(len - 1);
+        let l = last.min(len - 1);
+        let (lo, hi) = if f <= l { (f, l) } else { (l, f) };
+        self.anchor = Some(f);
+        self.cursor = Some(cursor.min(len - 1));
+        self.base_range = Some((lo, hi));
+        self.toggled.clear();
+    }
+
+    pub(crate) fn with_added_inclusive_range(
+        &self,
+        first: usize,
+        last: usize,
+        cursor: usize,
+        len: usize,
+    ) -> Self {
+        let mut next = self.clone();
+        if len == 0 {
+            next.clear();
+            return next;
+        }
+        let f = first.min(len - 1);
+        let l = last.min(len - 1);
+        let (lo, hi) = if f <= l { (f, l) } else { (l, f) };
+        next.anchor = Some(f);
+        next.cursor = Some(cursor.min(len - 1));
+        next.merge_interval(lo, hi);
+        next
+    }
+
+    fn merge_interval(&mut self, lo: usize, hi: usize) {
         if let Some((b_lo, b_hi)) = self.base_range
             && hi - lo > 64
             && lo <= b_hi.saturating_add(1)
@@ -316,6 +360,30 @@ impl RowSelection {
         }
         out
     }
+}
+
+/// Computes the inclusive `[first, last]` row indices intersected by a vertical marquee span
+/// `[start_y, end_y]` in list content coordinates.
+pub(crate) fn marquee_row_range(
+    start_y: f32,
+    end_y: f32,
+    row_height: f32,
+    total_rows: usize,
+) -> Option<(usize, usize)> {
+    if total_rows == 0 || row_height <= 0.0 {
+        return None;
+    }
+    let y0 = start_y.min(end_y);
+    let y1 = start_y.max(end_y);
+    let content_h = (total_rows as f32) * row_height;
+    if y1 <= 0.0 || y0 >= content_h {
+        return None;
+    }
+    let max_idx = total_rows - 1;
+    let first = ((y0.max(0.0) / row_height).floor() as usize).min(max_idx);
+    let effective_y1 = if y1 > y0 { (y1 - 0.01).max(0.0) } else { y1.max(0.0) };
+    let last = ((effective_y1 / row_height).floor() as usize).min(max_idx);
+    (first <= last).then_some((first, last))
 }
 
 /// Row left-click callback signature receiving row index, item snapshot, cursor position, and modifiers.
@@ -563,7 +631,7 @@ pub(crate) fn render_rows<T: 'static>(
 
 #[cfg(test)]
 mod tests {
-    use super::RowSelection;
+    use super::{RowSelection, marquee_row_range};
 
     #[test]
     fn single_and_toggle_selection_tracks_count_and_order() {
@@ -621,5 +689,27 @@ mod tests {
         single.clamp_to_len(5);
         assert_eq!(single.count(5), 0);
         assert_eq!(single.cursor(), Some(4));
+    }
+
+    #[test]
+    fn marquee_row_range_handles_down_up_empty_and_boundaries() {
+        assert_eq!(marquee_row_range(25.0, 80.0, 22.0, 10), Some((1, 3)));
+        assert_eq!(marquee_row_range(220.0, 140.0, 22.0, 8), Some((6, 7)));
+        assert_eq!(marquee_row_range(190.0, 240.0, 22.0, 8), None);
+        assert_eq!(marquee_row_range(0.0, 22.0, 22.0, 5), Some((0, 0)));
+        assert_eq!(marquee_row_range(0.0, 50.0, 22.0, 0), None);
+    }
+
+    #[test]
+    fn marquee_additive_selection_preserves_base_when_shrinking() {
+        let mut base = RowSelection::default();
+        base.select_single(1, 20);
+        assert!(base.toggle(3, 20));
+
+        let grown = base.with_added_inclusive_range(6, 9, 9, 20);
+        assert_eq!(grown.selected_indices(20, 100), vec![1, 3, 6, 7, 8, 9]);
+
+        let shrunk = base.with_added_inclusive_range(6, 7, 7, 20);
+        assert_eq!(shrunk.selected_indices(20, 100), vec![1, 3, 6, 7]);
     }
 }

@@ -341,7 +341,7 @@ const EN: Strings = Strings {
     btn_clear_all: "Clear All",
 
     sec_shortcut_ref: "Built-in Keyboard Shortcuts",
-    shortcut_ref_lines: "Space: Quick Look  ·  Ctrl+F / Ctrl+L: Focus search  ·  Ctrl/Shift+Click · Ctrl+A: Multi-select\nEnter: Open  ·  Ctrl+Enter: Reveal in Explorer  ·  Ctrl+C: Copy path(s)  ·  Ctrl+Shift+C: Copy file(s)\nF5: Rebuild index  ·  Ctrl+± / 0: Preview zoom",
+    shortcut_ref_lines: "Space: Quick Look  ·  Ctrl+F / Ctrl+L: Focus search  ·  Ctrl/Shift+Click · Drag Box · Ctrl+A: Multi-select\nEnter: Open  ·  Ctrl+Enter: Reveal in Explorer  ·  Ctrl+C: Copy path(s)  ·  Ctrl+Shift+C: Copy file(s)\nF5: Rebuild index  ·  Ctrl+± / 0: Preview zoom",
 
     sec_behavior: "Indexing, Appearance & Language",
     toggle_skip_build: "Skip Build Dirs (target/node_modules)",
@@ -500,7 +500,7 @@ const ZH_CN: Strings = Strings {
     btn_clear_all: "清空",
 
     sec_shortcut_ref: "内置快捷键一览",
-    shortcut_ref_lines: "空格：快速预览  ·  Ctrl+F / Ctrl+L：聚焦搜索框  ·  Ctrl/Shift+点击 · Ctrl+A：多选\nEnter：打开  ·  Ctrl+Enter：定位目录  ·  Ctrl+C：复制路径  ·  Ctrl+Shift+C：复制文件\nF5：重建索引  ·  Ctrl+± / 0：缩放预览",
+    shortcut_ref_lines: "空格：快速预览  ·  Ctrl+F / Ctrl+L：聚焦搜索框  ·  Ctrl/Shift+点击 · 鼠标框选 · Ctrl+A：多选\nEnter：打开  ·  Ctrl+Enter：定位目录  ·  Ctrl+C：复制路径  ·  Ctrl+Shift+C：复制文件\nF5：重建索引  ·  Ctrl+± / 0：缩放预览",
 
     sec_behavior: "索引、外观与界面语言",
     toggle_skip_build: "跳过构建缓存目录 (target/node_modules)",
