@@ -2,6 +2,14 @@
 
 All notable changes to EverySearch are documented in this file.
 
+## [0.4.9] - 2026-12-10
+
+### Changed & Added
+- **Silent Tray Startup on Windows Boot (`开机静默启动`)**:
+  - Added `--startup` (along with `--minimized`, `--silent`, and `--background`) launch flag handling so Windows auto-start initializes background indexing, global hotkeys, IPC server, and the system tray icon without popping open the main window.
+  - Updated the installer (`HKCU\...\Run\EverySearch`) to pass `--startup` and automatically upgrade existing legacy auto-start registry entries on startup or installer update.
+  - Added a **Start silently with Windows** (`开机静默启动（托盘运行）`) toggle directly in **Settings → General**.
+
 ## [0.4.8] - 2026-12-08
 
 ### Added

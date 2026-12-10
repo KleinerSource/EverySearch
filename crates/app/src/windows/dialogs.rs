@@ -7,6 +7,7 @@ use std::sync::Arc;
 use everysearch_engine::{BookmarkDef, FilterDef, SortSpec};
 use everysearch_indexd::client::{installed, installed_version};
 use everysearch_platform::hotkey::{Chord, HotkeyStatus, HotkeyTarget};
+use everysearch_platform::windows::autostart;
 use everysearch_platform::windows::drives::{
     VolumeInfo, VolumeKind, is_network_path, normalize_volume_root,
 };
@@ -341,6 +342,7 @@ fn render_tab_general(
     cx: &mut gpui::Context<MainWindow>,
 ) -> AnyElement {
     let s = i18n::strings();
+    let autostart_on = autostart::is_enabled();
     section_card(s.sec_behavior)
         .child(
             div()
@@ -363,6 +365,10 @@ fn render_tab_general(
                     let mut next = this.state.settings.read().clone();
                     next.minimize_to_tray = !next.minimize_to_tray;
                     this.state.update_settings(next);
+                    cx.notify();
+                })))
+                .child(pill_toggle("opt-autostart", s.toggle_autostart, autostart_on, cx.listener(|_, _, _, cx| {
+                    let _ = autostart::set_enabled(!autostart::is_enabled());
                     cx.notify();
                 }))),
         )

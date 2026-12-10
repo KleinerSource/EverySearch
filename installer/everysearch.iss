@@ -8,7 +8,7 @@
 #endif
 
 #ifndef AppVersion
-  #define AppVersion "0.4.8"
+  #define AppVersion "0.4.9"
 #endif
 #ifndef Arch
   #define Arch "x64"
@@ -65,11 +65,11 @@ zhcn.SelectTasksLabel2=选择安装 [name] 时希望执行的附加任务，然�
 
 [CustomMessages]
 en.TaskAddToPath=Add es.exe installation folder to PATH
-en.TaskAutoStart=Launch EverySearch automatically when Windows starts
+en.TaskAutoStart=Launch EverySearch silently in tray when Windows starts
 en.TaskInstallService=Install EverySearchIndex service for NTFS $MFT & USN journal (Admin install only)
 en.KeepSettings=Keep your EverySearch settings, filters and bookmarks for next time?
 zhcn.TaskAddToPath=将 es.exe 安装目录添加到系统/用户 PATH 环境变量
-zhcn.TaskAutoStart=Windows 启动时自动运行 EverySearch
+zhcn.TaskAutoStart=Windows 启动时自动静默运行 EverySearch（最小化到托盘）
 zhcn.TaskInstallService=安装 EverySearchIndex 后台服务以高速读取 NTFS $MFT 与 USN 日志（仅管理员模式）
 zhcn.KeepSettings=是否保留您的 EverySearch 设置、自定义过滤器与书签供下次安装使用？
 
@@ -90,7 +90,7 @@ Name: "{autoprograms}\EverySearch"; Filename: "{app}\everysearch.exe"; AppUserMo
 Name: "{autodesktop}\EverySearch"; Filename: "{app}\everysearch.exe"; AppUserModelID: "KleinerSource.EverySearch"; Tasks: desktopicon
 
 [Registry]
-Root: HKCU; Subkey: "Software\Microsoft\Windows\CurrentVersion\Run"; ValueType: string; ValueName: "EverySearch"; ValueData: """{app}\everysearch.exe"""; Flags: uninsdeletevalue; Tasks: autostart
+Root: HKCU; Subkey: "Software\Microsoft\Windows\CurrentVersion\Run"; ValueType: string; ValueName: "EverySearch"; ValueData: """{app}\everysearch.exe"" --startup"; Flags: uninsdeletevalue; Tasks: autostart
 
 [Run]
 Filename: "{app}\everysearch.exe"; Parameters: "--indexd install"; Tasks: installservice; Check: IsAdminInstallMode; Flags: runhidden waituntilterminated
@@ -182,10 +182,25 @@ begin
     WizardForm.NextButton.Caption := SetupMessage(msgButtonInstall);
 end;
 
+procedure UpgradeExistingAutoStart;
+var
+  Existing: String;
+begin
+  if RegQueryStringValue(HKEY_CURRENT_USER, 'Software\Microsoft\Windows\CurrentVersion\Run', 'EverySearch', Existing) then
+  begin
+    if (Trim(Existing) <> '') and (Pos('--STARTUP', Uppercase(Existing)) = 0) then
+      RegWriteStringValue(HKEY_CURRENT_USER, 'Software\Microsoft\Windows\CurrentVersion\Run', 'EverySearch', '"' + ExpandConstant('{app}\everysearch.exe') + '" --startup');
+  end;
+end;
+
 procedure CurStepChanged(CurStep: TSetupStep);
 begin
-  if (CurStep = ssPostInstall) and WizardIsTaskSelected('addtopath') then
-    AddDirToPath(ExpandConstant('{app}'));
+  if CurStep = ssPostInstall then
+  begin
+    if WizardIsTaskSelected('addtopath') then
+      AddDirToPath(ExpandConstant('{app}'));
+    UpgradeExistingAutoStart;
+  end;
 end;
 
 function PrepareToInstall(var NeedsRestart: Boolean): String;

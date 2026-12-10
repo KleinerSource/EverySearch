@@ -54,6 +54,7 @@ pub fn quit_running_instance() {
 /// Cleans up local cache, optional roaming config, and installed `EverySearchIndex` service.
 pub fn uninstall_cleanup(keep_settings: bool) {
     quit_running_instance();
+    let _ = everysearch_platform::windows::autostart::set_enabled(false);
     if everysearch_indexd::client::installed() {
         let _ = launch_elevated_indexd("uninstall");
     }
@@ -66,8 +67,9 @@ pub fn uninstall_cleanup(keep_settings: bool) {
 }
 
 /// Starts the EverySearch desktop application.
-pub fn run(initial_query: Option<String>) {
+pub fn run(initial_query: Option<String>, start_hidden: bool) {
     install_panic_logger();
+    let _ = everysearch_platform::windows::autostart::ensure_silent_if_enabled();
     application()
         .with_quit_mode(QuitMode::Explicit)
         .run(move |cx: &mut App| {
@@ -126,8 +128,11 @@ pub fn run(initial_query: Option<String>) {
                     });
             }
 
-            let mut main_handle: Option<WindowHandle<MainWindow>> =
-                open_main_window(cx, &state, initial_query);
+            let mut main_handle: Option<WindowHandle<MainWindow>> = if start_hidden {
+                None
+            } else {
+                open_main_window(cx, &state, initial_query)
+            };
             let mut launcher_handle: Option<WindowHandle<QuickLauncher>> = None;
 
             cx.spawn(async move |cx| {

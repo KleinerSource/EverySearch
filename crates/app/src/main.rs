@@ -11,7 +11,28 @@ use std::process::ExitCode;
 use std::time::Duration;
 
 use everysearch_platform::ipc::IpcRequest;
+use everysearch_platform::windows::autostart::is_silent_flag;
 use everysearch_platform::windows::ipc_pipe::send_request;
+
+fn parse_launch_args<I, S>(args: I) -> (Option<String>, bool)
+where
+    I: IntoIterator<Item = S>,
+    S: AsRef<str>,
+{
+    let mut start_hidden = false;
+    let mut parts: Vec<String> = Vec::new();
+    for raw in args {
+        let s = raw.as_ref();
+        if is_silent_flag(s) {
+            start_hidden = true;
+        } else {
+            parts.push(s.to_owned());
+        }
+    }
+    let query = parts.join(" ");
+    let initial_query = (!query.trim().is_empty()).then_some(query);
+    (initial_query, start_hidden)
+}
 
 fn main() -> ExitCode {
     let args: Vec<String> = std::env::args().collect();
@@ -36,19 +57,40 @@ fn main() -> ExitCode {
         return ExitCode::SUCCESS;
     }
 
-    let query = args.iter().skip(1).cloned().collect::<Vec<_>>().join(" ");
-    let req = IpcRequest::Activate {
-        query: (!query.trim().is_empty()).then_some(query.clone()),
-        launcher: false,
-    };
-    if send_request(&req, Duration::from_millis(250)).is_ok() {
-        return ExitCode::SUCCESS;
+    let (initial_query, start_hidden) = parse_launch_args(args.iter().skip(1));
+    if start_hidden {
+        if send_request(&IpcRequest::Status, Duration::from_millis(250)).is_ok() {
+            return ExitCode::SUCCESS;
+        }
+    } else {
+        let req = IpcRequest::Activate {
+            query: initial_query.clone(),
+            launcher: false,
+        };
+        if send_request(&req, Duration::from_millis(250)).is_ok() {
+            return ExitCode::SUCCESS;
+        }
     }
 
-    everysearch_app::run(if query.trim().is_empty() {
-        None
-    } else {
-        Some(query)
-    });
+    everysearch_app::run(initial_query, start_hidden);
     ExitCode::SUCCESS
+}
+
+#[cfg(test)]
+mod tests {
+    use super::parse_launch_args;
+
+    #[test]
+    fn parses_silent_startup_flags_and_preserves_query() {
+        assert_eq!(parse_launch_args(["--startup"]), (None, true));
+        assert_eq!(parse_launch_args(["--minimized"]), (None, true));
+        assert_eq!(parse_launch_args(["--silent"]), (None, true));
+        assert_eq!(parse_launch_args(["--background"]), (None, true));
+        assert_eq!(parse_launch_args(["report.pdf"]), (Some("report.pdf".to_owned()), false));
+        assert_eq!(
+            parse_launch_args(["--startup", "foo", "bar"]),
+            (Some("foo bar".to_owned()), true)
+        );
+        assert_eq!(parse_launch_args::<[&str; 0], &str>([]), (None, false));
+    }
 }

@@ -1,5 +1,6 @@
 //! Windows platform implementations.
 
+pub mod autostart;
 pub mod drag_drop;
 pub mod drives;
 pub mod hotkey;
