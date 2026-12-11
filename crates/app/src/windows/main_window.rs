@@ -370,39 +370,73 @@ impl MainWindow {
                 return;
             }
             let _ = this.update(cx, |win, cx| {
-                let prev_path = win.selected_item.as_ref().map(|i| i.path.clone());
-                let query_changed = win.last_query_key != query_key;
-                win.last_query_key = query_key;
-                win.results = res;
-                win.last_elapsed_ms = elapsed_ms;
-                let total = win.results.len();
-                if total == 0 {
-                    win.selection.clear();
-                    win.selected_item = None;
-                    win.marquee = None;
-                } else {
-                    if query_changed || win.selection.count(total) == 0 {
-                        win.selection.select_single(0, total);
-                    } else {
-                        win.selection.clamp_to_len(total);
-                        if win.selection.count(total) == 0 {
-                            win.selection.select_single(0, total);
-                        }
-                    }
-                    let cur = win.selection.cursor().unwrap_or(0);
-                    win.selected_item = win.results.resolve_row(cur);
-                    let same_item = prev_path.is_some()
-                        && win.selected_item.as_ref().map(|i| &i.path) == prev_path.as_ref();
-                    if !same_item {
-                        win.quick_look_pdf_page = 0;
-                        win.quick_look_zoom = 1.0;
-                        win.request_current_preview(cx);
-                    }
-                }
-                cx.notify();
+                win.apply_search_results(query_key, res, elapsed_ms, cx);
             });
         })
         .detach();
+    }
+
+    fn apply_search_results(
+        &mut self,
+        query_key: String,
+        res: MultiResultSet,
+        elapsed_ms: f64,
+        cx: &mut Context<Self>,
+    ) {
+        let prev_path = self.selected_item.as_ref().map(|i| i.path.clone());
+        let query_changed = self.last_query_key != query_key;
+        self.last_query_key = query_key;
+        self.results = res;
+        self.last_elapsed_ms = elapsed_ms;
+        let total = self.results.len();
+        if total == 0 {
+            self.selection.clear();
+            self.selected_item = None;
+            self.marquee = None;
+        } else {
+            if query_changed {
+                self.selection.select_single(0, total);
+            } else {
+                self.selection.clamp_to_len(total);
+                if self.marquee.is_none() {
+                    if self.selection.count(total) == 1
+                        && let Some(prev) = &prev_path
+                    {
+                        let cur = self.selection.cursor().unwrap_or(0);
+                        let same_row = self
+                            .results
+                            .resolve_row(cur)
+                            .as_ref()
+                            .is_some_and(|i| &i.path == prev);
+                        if !same_row {
+                            let lo = cur.saturating_sub(64);
+                            let hi = (cur + 65).min(total);
+                            if let Some(found) = (lo..hi).find(|&r| {
+                                self.results
+                                    .resolve_row(r)
+                                    .as_ref()
+                                    .is_some_and(|i| &i.path == prev)
+                            }) {
+                                self.selection.select_single(found, total);
+                            }
+                        }
+                    } else if self.selection.count(total) == 0 && prev_path.is_some() {
+                        let cur = self.selection.cursor().map_or(0, |c| c.min(total - 1));
+                        self.selection.select_single(cur, total);
+                    }
+                }
+            }
+            let cur = self.selection.cursor().unwrap_or(0);
+            self.selected_item = self.results.resolve_row(cur);
+            let same_item = prev_path.is_some()
+                && self.selected_item.as_ref().map(|i| &i.path) == prev_path.as_ref();
+            if !same_item {
+                self.quick_look_pdf_page = 0;
+                self.quick_look_zoom = 1.0;
+                self.request_current_preview(cx);
+            }
+        }
+        cx.notify();
     }
 
     fn toggle_sort(&mut self, col: SortColumn, cx: &mut Context<Self>) {

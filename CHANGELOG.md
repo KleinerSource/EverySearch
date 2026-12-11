@@ -2,6 +2,14 @@
 
 All notable changes to EverySearch are documented in this file.
 
+## [0.4.10] - 2026-12-11
+
+### Fixed
+- **Selection Jumping to First Row During Arrow Navigation (`修复方向键选择时跳回第一行`)**:
+  - Updated `QuickLauncher::run_query` to preserve the active selection by path (and clamp safely on removals) across background `IndexChanged` live refreshes when the search query has not changed, resetting to row 0 only when the user edits the query.
+  - Stopped synchronous `Path::is_dir()` probing on Quick Launcher `FrecencySnapshot` items in favor of stored `item.is_dir` metadata, avoiding UI-thread SMB stalls on NAS paths.
+  - Anchored single-row selection by path across bounded live insertions in `MainWindow::refresh_search` so background file changes do not shift or reset keyboard selection back to row 0.
+
 ## [0.4.9] - 2026-12-10
 
 ### Changed & Added

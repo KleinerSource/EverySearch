@@ -66,6 +66,7 @@ pub(crate) struct QuickLauncher {
     input: Entity<TextInput>,
     hits: Vec<LauncherItem>,
     selected: usize,
+    last_query: Option<String>,
     focus_handle: FocusHandle,
     scroll: UniformListScrollHandle,
     opened_at: Instant,
@@ -107,6 +108,7 @@ impl QuickLauncher {
             input,
             hits: Vec::new(),
             selected: 0,
+            last_query: None,
             focus_handle,
             scroll: UniformListScrollHandle::new(),
             opened_at: Instant::now(),
@@ -132,6 +134,7 @@ impl QuickLauncher {
     pub(crate) fn run_query(&mut self, cx: &mut Context<Self>) {
         let query = self.input.read(cx).committed_text();
         let trimmed = query.trim();
+        let prev_path = self.hits.get(self.selected).map(|h| h.path.clone());
         let show_hidden = self.state.settings.read().show_hidden;
         let now = SystemTime::now()
             .duration_since(UNIX_EPOCH)
@@ -145,11 +148,10 @@ impl QuickLauncher {
                 .take(12)
                 .map(|item| {
                     let name = file_name_of(&item.path);
-                    let is_dir = item.path.is_dir();
                     LauncherItem {
                         path: item.path.clone(),
                         name,
-                        is_dir,
+                        is_dir: item.is_dir,
                         size: 0,
                         score: (item.value * 1000.0) as u64,
                     }
@@ -171,8 +173,15 @@ impl QuickLauncher {
                     .map(|h| to_item(h, "", &snap))
                     .collect();
             }
+            self.selected = resolve_launcher_selection(
+                self.last_query.as_deref(),
+                trimmed,
+                self.selected,
+                prev_path.as_deref(),
+                &recent,
+            );
+            self.last_query = Some(String::new());
             self.hits = recent;
-            self.selected = 0;
             cx.notify();
             return;
         }
@@ -194,8 +203,15 @@ impl QuickLauncher {
             .collect();
         results.sort_by_key(|b| std::cmp::Reverse(b.score));
         results.truncate(24);
+        self.selected = resolve_launcher_selection(
+            self.last_query.as_deref(),
+            trimmed,
+            self.selected,
+            prev_path.as_deref(),
+            &results,
+        );
+        self.last_query = Some(trimmed.to_owned());
         self.hits = results;
-        self.selected = 0;
         cx.notify();
     }
 
@@ -532,5 +548,79 @@ impl Render for QuickLauncher {
                     .child(s.launcher_footer_left)
                     .child(s.launcher_footer_right),
             )
+    }
+}
+
+fn resolve_launcher_selection(
+    prev_query: Option<&str>,
+    new_query: &str,
+    prev_selected: usize,
+    prev_path: Option<&std::path::Path>,
+    new_hits: &[LauncherItem],
+) -> usize {
+    if new_hits.is_empty() || prev_query != Some(new_query) {
+        return 0;
+    }
+    if let Some(target) = prev_path
+        && let Some(pos) = new_hits.iter().position(|h| h.path.as_path() == target)
+    {
+        return pos;
+    }
+    prev_selected.min(new_hits.len() - 1)
+}
+
+#[cfg(test)]
+mod tests {
+    use std::path::{Path, PathBuf};
+
+    use super::{LauncherItem, resolve_launcher_selection};
+
+    fn item(p: &str) -> LauncherItem {
+        LauncherItem {
+            path: PathBuf::from(p),
+            name: p.to_owned(),
+            is_dir: false,
+            size: 0,
+            score: 0,
+        }
+    }
+
+    #[test]
+    fn preserves_selected_item_by_path_on_same_query_refresh() {
+        let new_hits = vec![item(r"C:\new.txt"), item(r"C:\a.txt"), item(r"C:\b.txt")];
+        let idx = resolve_launcher_selection(
+            Some("txt"),
+            "txt",
+            1,
+            Some(Path::new(r"C:\b.txt")),
+            &new_hits,
+        );
+        assert_eq!(idx, 2);
+    }
+
+    #[test]
+    fn clamps_selection_when_selected_item_removed_on_same_query_refresh() {
+        let new_hits = vec![item(r"C:\a.txt"), item(r"C:\b.txt")];
+        let idx = resolve_launcher_selection(
+            Some(""),
+            "",
+            5,
+            Some(Path::new(r"C:\gone.txt")),
+            &new_hits,
+        );
+        assert_eq!(idx, 1);
+    }
+
+    #[test]
+    fn resets_selection_to_zero_when_query_changes() {
+        let new_hits = vec![item(r"C:\a.txt"), item(r"C:\b.txt")];
+        let idx = resolve_launcher_selection(
+            Some("a"),
+            "ab",
+            1,
+            Some(Path::new(r"C:\b.txt")),
+            &new_hits,
+        );
+        assert_eq!(idx, 0);
     }
 }
