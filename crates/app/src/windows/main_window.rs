@@ -28,12 +28,12 @@ use gpui::{
     AnyElement, App, Bounds, Context, DispatchPhase, Entity, FocusHandle, Focusable, KeyBinding,
     KeyDownEvent, Modifiers, MouseButton, MouseDownEvent, MouseMoveEvent, MouseUpEvent, Pixels,
     Point, Render, ScrollStrategy, Styled as _, Subscription, UniformListScrollHandle, Window,
-    actions, canvas, div, point, prelude::*, px, uniform_list,
+    WindowBounds, actions, canvas, div, point, prelude::*, px, uniform_list,
 };
 
 use crate::build_info;
 use crate::i18n::{self, Language};
-use crate::settings::ColumnWidths;
+use crate::settings::{ColumnWidths, SavedWindowPlacement};
 use crate::state::{AppState, PreviewData, UiEvent, extract_content_needle};
 use crate::update::UpdateStatus;
 use crate::windows::dialogs::{
@@ -193,6 +193,7 @@ pub(crate) struct MainWindow {
     list_bounds: Rc<Cell<Bounds<Pixels>>>,
     marquee: Option<MarqueeState>,
     row_press_handled: bool,
+    bounds_save_gen: Arc<AtomicU64>,
     search_gen: Arc<AtomicU64>,
     cancel_search: Arc<AtomicBool>,
     _subs: Vec<Subscription>,
@@ -234,6 +235,10 @@ impl MainWindow {
             }
         });
 
+        let sub_bounds = cx.observe_window_bounds(window, |this, win, cx| {
+            this.on_window_bounds_changed(win, cx);
+        });
+
         let mut win = Self {
             state,
             search_input,
@@ -261,9 +266,10 @@ impl MainWindow {
             list_bounds: Rc::new(Cell::new(Bounds::default())),
             marquee: None,
             row_press_handled: false,
+            bounds_save_gen: Arc::new(AtomicU64::new(0)),
             search_gen: Arc::new(AtomicU64::new(0)),
             cancel_search: Arc::new(AtomicBool::new(false)),
-            _subs: vec![sub_input],
+            _subs: vec![sub_input, sub_bounds],
         };
         win.refresh_search(cx);
         win
@@ -287,6 +293,30 @@ impl MainWindow {
         self.search_input
             .update(cx, |inp, cx| inp.set_text(bm.query.clone(), cx));
         self.refresh_search(cx);
+    }
+
+    fn on_window_bounds_changed(&mut self, window: &Window, cx: &mut Context<Self>) {
+        let Some(placement) = placement_from_window(window) else {
+            return;
+        };
+        if !self.state.set_main_window_placement(placement) {
+            return;
+        }
+        let seq = self.bounds_save_gen.fetch_add(1, Ordering::Relaxed) + 1;
+        let gen_counter = Arc::clone(&self.bounds_save_gen);
+        let state = Arc::clone(&self.state);
+        cx.spawn(async move |_, cx| {
+            cx.background_executor()
+                .timer(Duration::from_millis(400))
+                .await;
+            if gen_counter.load(Ordering::Relaxed) != seq {
+                return;
+            }
+            cx.background_executor()
+                .spawn(async move { state.save_settings_snapshot() })
+                .await;
+        })
+        .detach();
     }
 
     pub(crate) fn set_theme(&mut self, mode: ThemeMode, cx: &mut Context<Self>) {
@@ -1223,6 +1253,21 @@ impl MainWindow {
             .detach();
         }
     }
+}
+
+fn placement_from_window(window: &Window) -> Option<SavedWindowPlacement> {
+    let (bounds, maximized) = match window.window_bounds() {
+        WindowBounds::Windowed(b) => (b, false),
+        WindowBounds::Maximized(b) | WindowBounds::Fullscreen(b) => (b, true),
+    };
+    let placement = SavedWindowPlacement {
+        x: f32::from(bounds.origin.x),
+        y: f32::from(bounds.origin.y),
+        width: f32::from(bounds.size.width),
+        height: f32::from(bounds.size.height),
+        maximized,
+    };
+    placement.is_valid().then_some(placement)
 }
 
 fn keystroke_to_chord(ks: &gpui::Keystroke) -> Option<Chord> {

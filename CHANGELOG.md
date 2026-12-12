@@ -2,6 +2,13 @@
 
 All notable changes to EverySearch are documented in this file.
 
+## [0.4.11] - 2026-12-13
+
+### Added
+- **Main Window Geometry Persistence (`记忆主窗口位置与尺寸`)**:
+  - Automatically remembers the Classic Main Window's restored coordinates, size, and maximized state in `settings.json` (`main_window`) via debounced bounds tracking (`400ms`) and synchronous flush on window close.
+  - Restores the window to the matching monitor (`display_id`) across app restarts and tray hide/show cycles, and safely re-centers while preserving remembered dimensions if a previously used monitor is disconnected.
+
 ## [0.4.10] - 2026-12-11
 
 ### Fixed

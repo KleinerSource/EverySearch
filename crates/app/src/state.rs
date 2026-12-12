@@ -33,7 +33,7 @@ use parking_lot::{Mutex, RwLock};
 use serde::{Deserialize, Serialize};
 
 use crate::build_info;
-use crate::settings::Settings;
+use crate::settings::{SavedWindowPlacement, Settings};
 use crate::update::{self, UpdateStatus};
 
 /// Maximum indexed items per network share/drive to keep SMB/NAS scans bounded.
@@ -668,6 +668,25 @@ impl AppState {
         if reload_hotkeys {
             let _ = self.ui_tx.send(UiEvent::HotkeysChanged);
         }
+    }
+
+    /// Records the Classic Main Window's placement in memory without triggering index reloads.
+    pub(crate) fn set_main_window_placement(&self, placement: SavedWindowPlacement) -> bool {
+        if !placement.is_valid() {
+            return false;
+        }
+        let mut cur = self.settings.write();
+        if cur.main_window.is_some_and(|prev| prev.approx_eq(placement)) {
+            return false;
+        }
+        cur.main_window = Some(placement);
+        true
+    }
+
+    /// Persists a snapshot of current settings to disk outside any write lock.
+    pub(crate) fn save_settings_snapshot(&self) {
+        let snapshot = self.settings.read().clone();
+        snapshot.save_default();
     }
 
     /// Returns the current Windows registration status for both global hotkeys.

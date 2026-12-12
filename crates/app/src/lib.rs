@@ -22,15 +22,22 @@ use everysearch_platform::windows::shell::launch_elevated_indexd;
 use everysearch_platform::windows::tray::{install as install_tray, set_visible as set_tray_visible};
 use everysearch_ui::theme::apply_mode;
 use gpui::{
-    App, AppContext as _, Bounds, QuitMode, TitlebarOptions, WindowBackgroundAppearance,
-    WindowBounds, WindowHandle, WindowKind, WindowOptions, px, size,
+    App, AppContext as _, Bounds, DisplayId, QuitMode, TitlebarOptions,
+    WindowBackgroundAppearance, WindowBounds, WindowHandle, WindowKind, WindowOptions, point, px,
+    size,
 };
 use gpui_platform::application;
 
+use crate::settings::SavedWindowPlacement;
 use crate::state::{AppState, UiEvent};
 use crate::windows::dialogs::ActiveDialog;
 use crate::windows::main_window::MainWindow;
 use crate::windows::quick_launcher::QuickLauncher;
+
+const DEFAULT_MAIN_W: f32 = 1120.0;
+const DEFAULT_MAIN_H: f32 = 720.0;
+const MIN_MAIN_W: f32 = 640.0;
+const MIN_MAIN_H: f32 = 420.0;
 
 /// Returns the formatted build version string (`vX.Y.Z · channel · commit`).
 pub fn version_line() -> String {
@@ -335,6 +342,52 @@ fn ensure_main_window(
     }
 }
 
+fn resolve_window_placement<Id: Copy>(
+    saved: Option<SavedWindowPlacement>,
+    screens: &[(Id, Bounds<gpui::Pixels>)],
+    primary_visible: Option<Bounds<gpui::Pixels>>,
+) -> Option<(WindowBounds, Option<Id>)> {
+    let p = saved.filter(|s| s.is_valid())?;
+    let rect = Bounds::new(
+        point(px(p.x), px(p.y)),
+        size(px(p.width.max(MIN_MAIN_W)), px(p.height.max(MIN_MAIN_H))),
+    );
+    let display_id = screens
+        .iter()
+        .filter_map(|(id, screen)| {
+            let overlap = screen.intersect(&rect);
+            (overlap.size.width >= px(200.0) && overlap.size.height >= px(100.0))
+                .then(|| (*id, f32::from(overlap.size.width) * f32::from(overlap.size.height)))
+        })
+        .max_by(|a, b| a.1.total_cmp(&b.1))
+        .map(|(id, _)| id);
+
+    let wrap = |b: Bounds<gpui::Pixels>| {
+        if p.maximized {
+            WindowBounds::Maximized(b)
+        } else {
+            WindowBounds::Windowed(b)
+        }
+    };
+
+    if let Some(id) = display_id {
+        return Some((wrap(rect), Some(id)));
+    }
+    let primary = primary_visible?;
+    let fitted = size(
+        rect.size.width.min(primary.size.width),
+        rect.size.height.min(primary.size.height),
+    );
+    let centered = Bounds::new(
+        point(
+            primary.origin.x + (primary.size.width - fitted.width) / 2.0,
+            primary.origin.y + (primary.size.height - fitted.height) / 2.0,
+        ),
+        fitted,
+    );
+    Some((wrap(centered), None))
+}
+
 fn open_main_window(
     cx: &mut App,
     state: &Arc<AppState>,
@@ -342,15 +395,30 @@ fn open_main_window(
 ) -> Option<WindowHandle<MainWindow>> {
     let state_for_view = Arc::clone(state);
     let state_for_close = Arc::clone(state);
-    let bounds = Bounds::centered(None, size(px(1120.0), px(720.0)), cx);
+    let saved = state.settings.read().main_window;
+    let screens: Vec<(DisplayId, Bounds<gpui::Pixels>)> =
+        cx.displays().iter().map(|d| (d.id(), d.bounds())).collect();
+    let primary_visible = cx.primary_display().map(|d| d.visible_bounds());
+    let (window_bounds, display_id) =
+        resolve_window_placement(saved, &screens, primary_visible).unwrap_or_else(|| {
+            (
+                WindowBounds::Windowed(Bounds::centered(
+                    None,
+                    size(px(DEFAULT_MAIN_W), px(DEFAULT_MAIN_H)),
+                    cx,
+                )),
+                None,
+            )
+        });
     cx.open_window(
         WindowOptions {
-            window_bounds: Some(WindowBounds::Windowed(bounds)),
+            window_bounds: Some(window_bounds),
+            display_id,
             titlebar: Some(TitlebarOptions {
                 title: Some("EverySearch".into()),
                 ..Default::default()
             }),
-            window_min_size: Some(size(px(640.0), px(420.0))),
+            window_min_size: Some(size(px(MIN_MAIN_W), px(MIN_MAIN_H))),
             window_background: WindowBackgroundAppearance::Opaque,
             focus: true,
             ..Default::default()
@@ -358,6 +426,7 @@ fn open_main_window(
         move |window, cx| {
             let entity = cx.new(|cx| MainWindow::new(state_for_view, initial_query, window, cx));
             cx.observe_release(&entity, move |_, _| {
+                state_for_close.save_settings_snapshot();
                 if !state_for_close.settings.read().minimize_to_tray {
                     let _ = state_for_close.ui_tx.send(UiEvent::Quit);
                 }
@@ -435,4 +504,72 @@ fn install_panic_logger() {
             prev(info);
         }));
     });
+}
+
+#[cfg(test)]
+mod tests {
+    use gpui::{Bounds, WindowBounds, point, px, size};
+
+    use super::resolve_window_placement;
+    use crate::settings::SavedWindowPlacement;
+
+    fn rect(x: f32, y: f32, w: f32, h: f32) -> Bounds<gpui::Pixels> {
+        Bounds::new(point(px(x), px(y)), size(px(w), px(h)))
+    }
+
+    #[test]
+    fn restores_windowed_and_maximized_placement_on_matching_monitor() {
+        let screens = [(1u32, rect(0.0, 0.0, 1920.0, 1080.0)), (2u32, rect(1920.0, 0.0, 2560.0, 1440.0))];
+        let saved = SavedWindowPlacement {
+            x: 2050.0,
+            y: 120.0,
+            width: 1280.0,
+            height: 800.0,
+            maximized: true,
+        };
+        let resolved = resolve_window_placement(Some(saved), &screens, Some(rect(0.0, 0.0, 1920.0, 1040.0)));
+        assert_eq!(
+            resolved,
+            Some((WindowBounds::Maximized(rect(2050.0, 120.0, 1280.0, 800.0)), Some(2)))
+        );
+    }
+
+    #[test]
+    fn recenters_and_preserves_size_when_saved_monitor_disconnected() {
+        let primary = rect(0.0, 0.0, 1920.0, 1040.0);
+        let screens = [(1u32, rect(0.0, 0.0, 1920.0, 1080.0))];
+        let saved = SavedWindowPlacement {
+            x: 2400.0,
+            y: 160.0,
+            width: 1300.0,
+            height: 820.0,
+            maximized: false,
+        };
+        let resolved = resolve_window_placement(Some(saved), &screens, Some(primary));
+        assert_eq!(
+            resolved,
+            Some((WindowBounds::Windowed(rect(310.0, 110.0, 1300.0, 820.0)), None))
+        );
+    }
+
+    #[test]
+    fn rejects_invalid_or_degenerate_saved_window_placement() {
+        let screens = [(1u32, rect(0.0, 0.0, 1920.0, 1080.0))];
+        let tiny = SavedWindowPlacement {
+            x: 100.0,
+            y: 100.0,
+            width: 120.0,
+            height: 80.0,
+            maximized: false,
+        };
+        let nan = SavedWindowPlacement {
+            x: f32::NAN,
+            y: 100.0,
+            width: 1000.0,
+            height: 700.0,
+            maximized: false,
+        };
+        assert_eq!(resolve_window_placement(Some(tiny), &screens, Some(screens[0].1)), None);
+        assert_eq!(resolve_window_placement(Some(nan), &screens, Some(screens[0].1)), None);
+    }
 }

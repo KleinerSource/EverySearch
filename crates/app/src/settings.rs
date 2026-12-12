@@ -26,6 +26,43 @@ pub(crate) struct ColumnWidths {
     pub(crate) date_modified: f32,
 }
 
+/// Saved Classic Main Window position, size (logical pixels), and maximized state.
+#[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize)]
+pub(crate) struct SavedWindowPlacement {
+    /// Left coordinate in logical pixels (normal restored position).
+    pub(crate) x: f32,
+    /// Top coordinate in logical pixels (normal restored position).
+    pub(crate) y: f32,
+    /// Width in logical pixels (normal restored width).
+    pub(crate) width: f32,
+    /// Height in logical pixels (normal restored height).
+    pub(crate) height: f32,
+    /// Whether the window was maximized.
+    #[serde(default)]
+    pub(crate) maximized: bool,
+}
+
+impl SavedWindowPlacement {
+    pub(crate) fn is_valid(self) -> bool {
+        self.x.is_finite()
+            && self.y.is_finite()
+            && self.width.is_finite()
+            && self.height.is_finite()
+            && self.width >= 320.0
+            && self.height >= 240.0
+            && self.width <= 16_384.0
+            && self.height <= 16_384.0
+    }
+
+    pub(crate) fn approx_eq(self, other: Self) -> bool {
+        (self.x - other.x).abs() < 0.5
+            && (self.y - other.y).abs() < 0.5
+            && (self.width - other.width).abs() < 0.5
+            && (self.height - other.height).abs() < 0.5
+            && self.maximized == other.maximized
+    }
+}
+
 impl Default for ColumnWidths {
     fn default() -> Self {
         Self {
@@ -81,6 +118,8 @@ pub(crate) struct Settings {
     pub(crate) launcher_hotkey: String,
     /// Result table column widths.
     pub(crate) columns: ColumnWidths,
+    /// Saved Classic Main Window geometry and maximized state.
+    pub(crate) main_window: Option<SavedWindowPlacement>,
 }
 
 impl Default for Settings {
@@ -105,6 +144,7 @@ impl Default for Settings {
             main_hotkey: "ctrl-alt-f".to_owned(),
             launcher_hotkey: "alt-space".to_owned(),
             columns: ColumnWidths::default(),
+            main_window: None,
         }
     }
 }
