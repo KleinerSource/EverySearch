@@ -1,14 +1,19 @@
 //! Full-set parallel search and columnar sorting over [`Index`] + [`Overlay`].
 
+use std::collections::HashMap;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::time::Instant;
 
 use super::search::{MASK_NON_ASCII, scan_pool};
 use super::storage::{PoolEntry, pool_entry};
+use super::tree::SupersededBits;
 use super::{FLAG_DIR, FLAG_HIDDEN, Index, NO_PARENT, Overlay};
 use crate::query::{ItemView, ParsedQuery, QueryAtom, QueryExpr, TextMatcher};
-use crate::sort::{OVERLAY_BIT, OverlayHit, ResultSet, SortSpec, make_overlay_hit, sort_packed_ids};
+use crate::sort::{
+    OVERLAY_BIT, OverlayHit, ResultSet, SortSpec, cmp_name_fast, cmp_packed_ids, make_overlay_hit,
+    sort_packed_ids,
+};
 
 const CHUNK: usize = 16 * 1024;
 
@@ -125,7 +130,22 @@ impl Index {
         }
 
         let empty_query = matches!(query.expr, QueryExpr::Empty);
-        let has_overlay = opts.overlay.is_some_and(|ov| !ov.is_empty());
+        let dummy_cancel = AtomicBool::new(false);
+        let superseded_bits = if let Some(ov) = opts.overlay.filter(|ov| !ov.is_empty()) {
+            match self.overlay_superseded_bits(ov, opts.cancel.unwrap_or(&dummy_cancel)) {
+                SupersededBits::Cancelled => {
+                    return ResultSet {
+                        cancelled: true,
+                        elapsed: started.elapsed(),
+                        ..ResultSet::default()
+                    };
+                }
+                SupersededBits::None => None,
+                SupersededBits::Bits(bits) => Some(bits),
+            }
+        } else {
+            None
+        };
 
         // Precompute positive fast needles for bitwise mask prefiltering.
         let mut positive_texts = Vec::new();
@@ -181,7 +201,7 @@ impl Index {
                     &fast_needles,
                     name_bits.as_deref(),
                     has_children_bits.as_deref(),
-                    has_overlay,
+                    superseded_bits.as_deref(),
                     &mut out,
                 );
             }
@@ -305,7 +325,7 @@ impl Index {
         fast_needles: &[FastNeedle],
         name_bits: Option<&[u64]>,
         has_children_bits: Option<&[u64]>,
-        has_overlay: bool,
+        superseded_bits: Option<&[u64]>,
         out: &mut ChunkHits,
     ) {
         let nodes = &*self.nodes;
@@ -314,7 +334,6 @@ impl Index {
         let sizes = self.sizes();
         let names_pool: &str = &self.names;
         let empty_query = matches!(query.expr, QueryExpr::Empty);
-        let overlay = opts.overlay;
         let mut sp_buf: Vec<&str> = Vec::with_capacity(8);
 
         for k in range {
@@ -389,11 +408,12 @@ impl Index {
                 continue;
             }
 
-            if has_overlay && let Some(ov) = overlay {
-                let path = self.path_of(id);
-                if ov.is_removed(&path) || ov.added.contains_key(&path) {
-                    continue;
-                }
+            if let Some(bits) = superseded_bits
+                && bits
+                    .get(id as usize / 64)
+                    .is_some_and(|w| (*w & (1u64 << (id as usize % 64))) != 0)
+            {
+                continue;
             }
 
             if is_dir {
@@ -403,6 +423,248 @@ impl Index {
             }
             out.ids.push(id);
         }
+    }
+
+    /// Collects all visible base node IDs for an empty query (excluding overlay changes).
+    pub(crate) fn collect_empty_base_ids(
+        &self,
+        show_hidden: bool,
+        cancel: &AtomicBool,
+    ) -> Option<(Vec<u32>, usize, usize)> {
+        let mut ids = Vec::with_capacity(self.nodes.len());
+        let mut files = 0usize;
+        let mut dirs = 0usize;
+        for (i, node) in self.nodes.iter().enumerate() {
+            if i.trailing_zeros() >= 14 && cancel.load(Ordering::Relaxed) {
+                return None;
+            }
+            let flags = node.flags();
+            if !show_hidden && flags & FLAG_HIDDEN != 0 {
+                continue;
+            }
+            let Ok(id) = u32::try_from(i) else {
+                break;
+            };
+            if flags & FLAG_DIR != 0 {
+                dirs += 1;
+            } else {
+                files += 1;
+            }
+            ids.push(id);
+        }
+        if cancel.load(Ordering::Relaxed) {
+            return None;
+        }
+        Some((ids, files, dirs))
+    }
+
+    fn collect_sorted_overlay_hits(
+        &self,
+        overlay: &Overlay,
+        sort: SortSpec,
+        show_hidden: bool,
+        cancel: &AtomicBool,
+    ) -> Option<(Vec<OverlayHit>, Vec<u32>)> {
+        let mut overlay_hits = Vec::with_capacity(overlay.added.len());
+        for (k, (path, (seen, _))) in overlay.added.iter().enumerate() {
+            if k.trailing_zeros() >= 10 && cancel.load(Ordering::Relaxed) {
+                return None;
+            }
+            if (!show_hidden && seen.hidden) || overlay.is_removed(path) {
+                continue;
+            }
+            overlay_hits.push(make_overlay_hit(
+                path,
+                seen.is_dir,
+                seen.size,
+                u32::try_from(seen.modified).unwrap_or(u32::MAX),
+                seen.attrs,
+                seen.cloud,
+            ));
+        }
+        let max_ov = usize::try_from(OVERLAY_BIT - 1).unwrap_or(usize::MAX);
+        if overlay_hits.len() > max_ov {
+            overlay_hits.truncate(max_ov);
+        }
+        let mut ov_ids: Vec<u32> = (0..overlay_hits.len())
+            .filter_map(|i| u32::try_from(i).ok().map(|idx| OVERLAY_BIT | idx))
+            .collect();
+        sort_packed_ids(Some(self), &overlay_hits, &mut ov_ids, sort);
+        Some((overlay_hits, ov_ids))
+    }
+
+    /// Merges pre-sorted base node IDs with `overlay` additions while filtering superseded base
+    /// items via an `O(1)` bitset.
+    pub(crate) fn apply_overlay_to_presorted(
+        &self,
+        base_items: &Arc<[u32]>,
+        base_files: usize,
+        base_dirs: usize,
+        overlay: &Overlay,
+        sort: SortSpec,
+        show_hidden: bool,
+        cancel: &AtomicBool,
+    ) -> Option<ResultSet> {
+        let started = Instant::now();
+        if cancel.load(Ordering::Relaxed) {
+            return None;
+        }
+        if overlay.is_empty() {
+            return Some(ResultSet {
+                items: Arc::clone(base_items),
+                overlay_hits: Arc::from([]),
+                file_count: base_files,
+                dir_count: base_dirs,
+                elapsed: started.elapsed(),
+                cancelled: false,
+            });
+        }
+        let superseded_bits = match self.overlay_superseded_bits(overlay, cancel) {
+            SupersededBits::Cancelled => return None,
+            SupersededBits::None => None,
+            SupersededBits::Bits(bits) => Some(bits),
+        };
+        let (overlay_hits, ov_ids) =
+            self.collect_sorted_overlay_hits(overlay, sort, show_hidden, cancel)?;
+        if ov_ids.is_empty() && superseded_bits.is_none() {
+            return Some(ResultSet {
+                items: Arc::clone(base_items),
+                overlay_hits: Arc::from([]),
+                file_count: base_files,
+                dir_count: base_dirs,
+                elapsed: started.elapsed(),
+                cancelled: false,
+            });
+        }
+        let mut file_count = base_files;
+        let mut dir_count = base_dirs;
+        for h in &overlay_hits {
+            if h.is_dir {
+                dir_count += 1;
+            } else {
+                file_count += 1;
+            }
+        }
+        let items = self.merge_presorted_items(
+            base_items,
+            superseded_bits.as_deref(),
+            &overlay_hits,
+            &ov_ids,
+            sort,
+            &mut file_count,
+            &mut dir_count,
+            cancel,
+        )?;
+        Some(ResultSet {
+            items: Arc::from(items),
+            overlay_hits: Arc::from(overlay_hits),
+            file_count,
+            dir_count,
+            elapsed: started.elapsed(),
+            cancelled: false,
+        })
+    }
+
+    #[expect(clippy::too_many_arguments, reason = "presorted merge slices, overlay state, sort, counters, cancel")]
+    fn merge_presorted_items(
+        &self,
+        base_items: &[u32],
+        sup: Option<&[u64]>,
+        overlay_hits: &[OverlayHit],
+        ov_ids: &[u32],
+        sort: SortSpec,
+        file_count: &mut usize,
+        dir_count: &mut usize,
+        cancel: &AtomicBool,
+    ) -> Option<Vec<u32>> {
+        let mut items = Vec::with_capacity(base_items.len() + ov_ids.len());
+        let emit_base = |slice: &[u32], out: &mut Vec<u32>, files: &mut usize, dirs: &mut usize| {
+            let Some(bits) = sup else {
+                out.extend_from_slice(slice);
+                return;
+            };
+            for &id in slice {
+                let is_sup = bits
+                    .get(id as usize / 64)
+                    .is_some_and(|w| (*w & (1u64 << (id as usize % 64))) != 0);
+                if is_sup {
+                    if self.is_dir_of(id as usize) {
+                        *dirs = dirs.saturating_sub(1);
+                    } else {
+                        *files = files.saturating_sub(1);
+                    }
+                } else {
+                    out.push(id);
+                }
+            }
+        };
+
+        let mut parent_cache: HashMap<u32, String> = HashMap::new();
+        let mut cmp_base_vs_ov = |base_id: u32, ov_id: u32| -> std::cmp::Ordering {
+            cmp_packed_ids(Some(self), overlay_hits, base_id, ov_id, sort, || {
+                let p = self.parent_of(base_id as usize);
+                let ov_parent = overlay_hits
+                    .get((ov_id & !OVERLAY_BIT) as usize)
+                    .map_or("", |h| h.parent.as_str());
+                if p == NO_PARENT {
+                    cmp_name_fast("", ov_parent)
+                } else {
+                    let base_parent = parent_cache
+                        .entry(p)
+                        .or_insert_with(|| self.path_of(p).to_string_lossy().to_lowercase());
+                    cmp_name_fast(base_parent, ov_parent)
+                }
+            })
+        };
+
+        if ov_ids.is_empty() {
+            emit_base(base_items, &mut items, file_count, dir_count);
+        } else if ov_ids.len().saturating_mul(24) < base_items.len() {
+            let mut cursor = 0usize;
+            for (k, &ov_id) in ov_ids.iter().enumerate() {
+                if k.trailing_zeros() >= 8 && cancel.load(Ordering::Relaxed) {
+                    return None;
+                }
+                let rel = base_items[cursor..]
+                    .partition_point(|&b| cmp_base_vs_ov(b, ov_id) == std::cmp::Ordering::Less);
+                let next_cursor = cursor + rel;
+                emit_base(
+                    &base_items[cursor..next_cursor],
+                    &mut items,
+                    file_count,
+                    dir_count,
+                );
+                items.push(ov_id);
+                cursor = next_cursor;
+            }
+            emit_base(&base_items[cursor..], &mut items, file_count, dir_count);
+        } else {
+            let mut b_pos = 0usize;
+            let mut o_pos = 0usize;
+            let mut step = 0usize;
+            while b_pos < base_items.len() && o_pos < ov_ids.len() {
+                step += 1;
+                if step.trailing_zeros() >= 12 && cancel.load(Ordering::Relaxed) {
+                    return None;
+                }
+                let base_id = base_items[b_pos];
+                let ov_id = ov_ids[o_pos];
+                if cmp_base_vs_ov(base_id, ov_id) == std::cmp::Ordering::Greater {
+                    items.push(ov_id);
+                    o_pos += 1;
+                } else {
+                    emit_base(&[base_id], &mut items, file_count, dir_count);
+                    b_pos += 1;
+                }
+            }
+            emit_base(&base_items[b_pos..], &mut items, file_count, dir_count);
+            items.extend_from_slice(&ov_ids[o_pos..]);
+        }
+
+        if cancel.load(Ordering::Relaxed) {
+            return None;
+        }
+        Some(items)
     }
 
     fn node_depth(&self, mut id: u32) -> u16 {

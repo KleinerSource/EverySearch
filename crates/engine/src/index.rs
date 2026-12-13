@@ -47,7 +47,7 @@ use tree::Children;
 
 pub use merge::Merged;
 pub use persist::{IndexHeader, Readahead};
-pub(crate) use search::{PathMatcher, split_query};
+pub(crate) use search::{PathMatcher, scan_pool, split_query};
 pub use search::{Search, SearchResult};
 pub use search_all::AllSearchOpts;
 pub use sizes::IndexedDirSize;

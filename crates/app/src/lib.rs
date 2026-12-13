@@ -145,31 +145,19 @@ pub fn run(initial_query: Option<String>, start_hidden: bool) {
             cx.spawn(async move |cx| {
                 let _ipc_keepalive = ipc_guard;
                 let mut hotkey_guard = hotkey_guard;
-                while let Ok(ev) = ui_rx.recv_async().await {
-                    let should_quit = ev == UiEvent::Quit;
-                    cx.update(|cx| match ev {
-                        UiEvent::HotkeysChanged => {
-                            apply_global_hotkeys(&state, &hk_tx, &mut hotkey_guard);
-                            if let Some(h) = &main_handle {
-                                let _ = h.update(cx, |_, _, cx| cx.notify());
-                            }
-                        }
-                        UiEvent::SetHotkeysSuspended(true) => {
-                            hotkey_guard = None;
-                        }
-                        UiEvent::SetHotkeysSuspended(false) => {
-                            apply_global_hotkeys(&state, &hk_tx, &mut hotkey_guard);
-                            if let Some(h) = &main_handle {
-                                let _ = h.update(cx, |_, _, cx| cx.notify());
-                            }
-                        }
-                        other => handle_ui_event(
-                            other,
+                while let Ok(first) = ui_rx.recv_async().await {
+                    let batch =
+                        coalesce_ui_events(first, std::iter::from_fn(|| ui_rx.try_recv().ok()));
+                    let should_quit = cx.update(|cx| {
+                        dispatch_ui_batch(
+                            batch,
                             &state,
+                            &hk_tx,
+                            &mut hotkey_guard,
                             &mut main_handle,
                             &mut launcher_handle,
                             cx,
-                        ),
+                        )
                     });
                     if should_quit {
                         drop(hotkey_guard.take());
@@ -237,6 +225,73 @@ fn apply_global_hotkeys(
     state.set_hotkey_status(main_st, launcher_st);
 }
 
+fn dispatch_ui_batch(
+    batch: Vec<UiEvent>,
+    state: &Arc<AppState>,
+    hk_tx: &flume::Sender<HotkeyTarget>,
+    hotkey_guard: &mut Option<Registration>,
+    main_handle: &mut Option<WindowHandle<MainWindow>>,
+    launcher_handle: &mut Option<WindowHandle<QuickLauncher>>,
+    cx: &mut App,
+) -> bool {
+    let mut should_quit = false;
+    for ev in batch {
+        if ev == UiEvent::Quit {
+            should_quit = true;
+        }
+        match ev {
+            UiEvent::HotkeysChanged => {
+                apply_global_hotkeys(state, hk_tx, hotkey_guard);
+                if let Some(h) = main_handle
+                    && h.update(cx, |_, _, cx| cx.notify()).is_err()
+                {
+                    *main_handle = None;
+                }
+            }
+            UiEvent::SetHotkeysSuspended(true) => {
+                *hotkey_guard = None;
+            }
+            UiEvent::SetHotkeysSuspended(false) => {
+                apply_global_hotkeys(state, hk_tx, hotkey_guard);
+                if let Some(h) = main_handle
+                    && h.update(cx, |_, _, cx| cx.notify()).is_err()
+                {
+                    *main_handle = None;
+                }
+            }
+            other => handle_ui_event(other, state, main_handle, launcher_handle, cx),
+        }
+    }
+    should_quit
+}
+
+fn coalesce_ui_events(
+    first: UiEvent,
+    drained: impl IntoIterator<Item = UiEvent>,
+) -> Vec<UiEvent> {
+    let mut seen_mask: u8 = 0;
+    let mut out = Vec::new();
+    for ev in std::iter::once(first).chain(drained) {
+        let bit = match ev {
+            UiEvent::IndexChanged => 1 << 0,
+            UiEvent::IconReady => 1 << 1,
+            UiEvent::PreviewReady => 1 << 2,
+            UiEvent::DirSizesReady => 1 << 3,
+            UiEvent::UpdateChanged => 1 << 4,
+            UiEvent::DrivesChanged => 1 << 5,
+            _ => 0,
+        };
+        if bit != 0 {
+            if seen_mask & bit != 0 {
+                continue;
+            }
+            seen_mask |= bit;
+        }
+        out.push(ev);
+    }
+    out
+}
+
 fn handle_ui_event(
     ev: UiEvent,
     state: &Arc<AppState>,
@@ -246,11 +301,16 @@ fn handle_ui_event(
 ) {
     match ev {
         UiEvent::IndexChanged => {
-            if let Some(h) = main_handle {
-                let _ = h.update(cx, |win, _, cx| win.refresh_search(cx));
+            if let Some(h) = main_handle
+                && h.update(cx, |win, window, cx| win.on_index_changed(window, cx))
+                    .is_err()
+            {
+                *main_handle = None;
             }
-            if let Some(h) = launcher_handle {
-                let _ = h.update(cx, |win, _, cx| win.run_query(cx));
+            if let Some(h) = launcher_handle
+                && h.update(cx, |win, _, cx| win.on_index_changed(cx)).is_err()
+            {
+                *launcher_handle = None;
             }
         }
         UiEvent::IconReady
@@ -258,19 +318,27 @@ fn handle_ui_event(
         | UiEvent::DirSizesReady
         | UiEvent::UpdateChanged
         | UiEvent::DrivesChanged => {
-            if let Some(h) = main_handle {
-                let _ = h.update(cx, |_, _, cx| cx.notify());
+            if let Some(h) = main_handle
+                && h.update(cx, |_, _, cx| cx.notify()).is_err()
+            {
+                *main_handle = None;
             }
-            if let Some(h) = launcher_handle {
-                let _ = h.update(cx, |_, _, cx| cx.notify());
+            if let Some(h) = launcher_handle
+                && h.update(cx, |_, _, cx| cx.notify()).is_err()
+            {
+                *launcher_handle = None;
             }
         }
         UiEvent::LanguageChanged => {
-            if let Some(h) = main_handle {
-                let _ = h.update(cx, |_, _, cx| cx.notify());
+            if let Some(h) = main_handle
+                && h.update(cx, |_, _, cx| cx.notify()).is_err()
+            {
+                *main_handle = None;
             }
-            if let Some(h) = launcher_handle {
-                let _ = h.update(cx, |win, _, cx| win.sync_language(cx));
+            if let Some(h) = launcher_handle
+                && h.update(cx, |win, _, cx| win.sync_language(cx)).is_err()
+            {
+                *launcher_handle = None;
             }
         }
         UiEvent::ShowMain | UiEvent::ToggleMain => {
@@ -571,5 +639,36 @@ mod tests {
         };
         assert_eq!(resolve_window_placement(Some(tiny), &screens, Some(screens[0].1)), None);
         assert_eq!(resolve_window_placement(Some(nan), &screens, Some(screens[0].1)), None);
+    }
+
+    #[test]
+    fn coalesce_ui_events_deduplicates_burst_updates_and_preserves_control_order() {
+        use crate::state::UiEvent;
+
+        let out = super::coalesce_ui_events(
+            UiEvent::IndexChanged,
+            [
+                UiEvent::IndexChanged,
+                UiEvent::IconReady,
+                UiEvent::ShowMainWithQuery("foo".to_owned()),
+                UiEvent::IndexChanged,
+                UiEvent::IconReady,
+                UiEvent::DirSizesReady,
+                UiEvent::DirSizesReady,
+                UiEvent::ShowMainWithQuery("bar".to_owned()),
+                UiEvent::Quit,
+            ],
+        );
+        assert_eq!(
+            out,
+            vec![
+                UiEvent::IndexChanged,
+                UiEvent::IconReady,
+                UiEvent::ShowMainWithQuery("foo".to_owned()),
+                UiEvent::DirSizesReady,
+                UiEvent::ShowMainWithQuery("bar".to_owned()),
+                UiEvent::Quit,
+            ]
+        );
     }
 }

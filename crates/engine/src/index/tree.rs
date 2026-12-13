@@ -310,6 +310,29 @@ impl Below {
     }
 }
 
+/// Result of computing which base node IDs are superseded by an [`Overlay`].
+pub(crate) enum SupersededBits {
+    /// No base nodes are superseded.
+    None,
+    /// Computation was cancelled early.
+    Cancelled,
+    /// Packed bitset indexed by base node ID.
+    Bits(Vec<u64>),
+}
+
+#[derive(Default)]
+struct OverlayStep {
+    next: HashMap<String, usize>,
+    added: bool,
+    removed: bool,
+}
+
+#[derive(Default)]
+struct ChildrenScanStep {
+    next: HashMap<String, usize>,
+    target: Option<usize>,
+}
+
 impl Index {
     /// Builds the table of each folder's children, so [`Self::items_under`] visits just a folder's
     /// subtree and finds the folder without a pass over the whole index. Call it once the index is
@@ -460,24 +483,252 @@ impl Index {
         (depth == rel.len() && entered(node)).then_some(cur)
     }
 
+    /// Resolves any node matching `path` (including pruned folders, links, and files) using
+    /// `self.children`.
+    fn resolve_any_with_children(&self, children: &Children, path: &Path) -> Option<u32> {
+        let (root, rel) = self
+            .roots
+            .iter()
+            .find_map(|r| rel_components(path, r).map(|rel| (r, rel)))?;
+        let root_name = root.to_string_lossy();
+        let name_of = |id: u32| self.name(&self.nodes[id as usize]);
+        let mut cur = *children
+            .roots
+            .iter()
+            .find(|&&id| eq_ignore_case(name_of(id), &root_name))?;
+        for part in &rel {
+            cur = *children
+                .of_folder(cur)
+                .iter()
+                .find(|&&id| eq_ignore_case(name_of(id), part))?;
+        }
+        Some(cur)
+    }
+
+    /// Builds a bitset of base node IDs superseded by `overlay` (removed, inside a removed
+    /// directory, or replaced/updated in `overlay.added`), avoiding per-node `path_of`
+    /// allocations during full-set searches.
+    pub(crate) fn overlay_superseded_bits(
+        &self,
+        overlay: &Overlay,
+        cancel: &AtomicBool,
+    ) -> SupersededBits {
+        if overlay.is_empty() || self.nodes.is_empty() {
+            return SupersededBits::None;
+        }
+        let words = self.nodes.len().div_ceil(64);
+        let mut bits = vec![0u64; words];
+        let mut any = false;
+        let set_bit = |bits: &mut [u64], any: &mut bool, id: usize| {
+            if let Some(w) = bits.get_mut(id / 64) {
+                *w |= 1u64 << (id % 64);
+                *any = true;
+            }
+        };
+        let has_bit = |bits: &[u64], id: usize| -> bool {
+            bits.get(id / 64)
+                .is_some_and(|w| (*w & (1u64 << (id % 64))) != 0)
+        };
+
+        if let Some(children) = &self.children {
+            // Mark removed subtrees first so an added path underneath never stops subtree DFS.
+            let mut stack = Vec::new();
+            for (k, path) in overlay.removed.keys().enumerate() {
+                if k.trailing_zeros() >= 8 && cancel.load(Ordering::Relaxed) {
+                    return SupersededBits::Cancelled;
+                }
+                if let Some(root_id) = self.resolve_any_with_children(children, path)
+                    && !has_bit(&bits, root_id as usize)
+                {
+                    stack.push(root_id);
+                    while let Some(id) = stack.pop() {
+                        if has_bit(&bits, id as usize) {
+                            continue;
+                        }
+                        set_bit(&mut bits, &mut any, id as usize);
+                        stack.extend_from_slice(children.of_folder(id));
+                    }
+                }
+            }
+            for (k, path) in overlay.added.keys().enumerate() {
+                if k.trailing_zeros() >= 8 && cancel.load(Ordering::Relaxed) {
+                    return SupersededBits::Cancelled;
+                }
+                if let Some(id) = self.resolve_any_with_children(children, path) {
+                    set_bit(&mut bits, &mut any, id as usize);
+                }
+            }
+            return if any {
+                SupersededBits::Bits(bits)
+            } else {
+                SupersededBits::None
+            };
+        }
+
+        self.overlay_superseded_bits_trie(overlay, cancel)
+    }
+
+    fn build_overlay_trie(&self, overlay: &Overlay) -> (Vec<OverlayStep>, Vec<(String, usize)>) {
+        let mut steps: Vec<OverlayStep> = Vec::new();
+        let mut root_steps: Vec<(String, usize)> = Vec::new();
+        let mut insert_path = |path: &Path, is_removed: bool| {
+            let Some((root, rel)) = self
+                .roots
+                .iter()
+                .find_map(|r| rel_components(path, r).map(|rel| (r, rel)))
+            else {
+                return;
+            };
+            let root_key = root.to_string_lossy().to_lowercase();
+            let mut cur = if let Some(&(_, s)) = root_steps.iter().find(|(n, _)| *n == root_key) {
+                s
+            } else {
+                steps.push(OverlayStep::default());
+                let s = steps.len() - 1;
+                root_steps.push((root_key, s));
+                s
+            };
+            for part in rel {
+                let key = part.to_lowercase();
+                cur = if let Some(&next) = steps[cur].next.get(&key) {
+                    next
+                } else {
+                    steps.push(OverlayStep::default());
+                    let next = steps.len() - 1;
+                    steps[cur].next.insert(key, next);
+                    next
+                };
+            }
+            if is_removed {
+                steps[cur].removed = true;
+            } else {
+                steps[cur].added = true;
+            }
+        };
+        for path in overlay.removed.keys() {
+            insert_path(path, true);
+        }
+        for path in overlay.added.keys() {
+            insert_path(path, false);
+        }
+        (steps, root_steps)
+    }
+
+    fn overlay_superseded_bits_trie(
+        &self,
+        overlay: &Overlay,
+        cancel: &AtomicBool,
+    ) -> SupersededBits {
+        let (steps, root_steps) = self.build_overlay_trie(overlay);
+        if steps.is_empty() {
+            return SupersededBits::None;
+        }
+        let words = self.nodes.len().div_ceil(64);
+        let mut bits = vec![0u64; words];
+        let mut any = false;
+        let mut removed_bits = vec![0u64; words];
+        let mut on_bits = vec![0u64; words];
+        let mut on: Vec<(u32, usize)> = Vec::new();
+        for (i, node) in self.nodes.iter().enumerate() {
+            if i.trailing_zeros() >= 16 && cancel.load(Ordering::Relaxed) {
+                return SupersededBits::Cancelled;
+            }
+            let p = node.parent();
+            if p != NO_PARENT
+                && removed_bits
+                    .get(p as usize / 64)
+                    .is_some_and(|w| (*w & (1u64 << (p as usize % 64))) != 0)
+            {
+                removed_bits[i / 64] |= 1u64 << (i % 64);
+                bits[i / 64] |= 1u64 << (i % 64);
+                any = true;
+                continue;
+            }
+            let step = if p == NO_PARENT {
+                let low = self.name(node).to_lowercase();
+                root_steps.iter().find(|(n, _)| *n == low).map(|&(_, s)| s)
+            } else if on_bits
+                .get(p as usize / 64)
+                .is_some_and(|w| (*w & (1u64 << (p as usize % 64))) != 0)
+            {
+                on.binary_search_by_key(&p, |&(id, _)| id)
+                    .ok()
+                    .and_then(|at| steps[on[at].1].next.get(&self.name(node).to_lowercase()).copied())
+            } else {
+                None
+            };
+            let Some(step) = step else {
+                continue;
+            };
+            if steps[step].removed {
+                removed_bits[i / 64] |= 1u64 << (i % 64);
+                bits[i / 64] |= 1u64 << (i % 64);
+                any = true;
+            } else if steps[step].added {
+                bits[i / 64] |= 1u64 << (i % 64);
+                any = true;
+            }
+            if !steps[step].next.is_empty() {
+                on_bits[i / 64] |= 1u64 << (i % 64);
+                on.push((u32::try_from(i).unwrap_or(u32::MAX), step));
+            }
+        }
+        if any {
+            SupersededBits::Bits(bits)
+        } else {
+            SupersededBits::None
+        }
+    }
+
     /// What the index holds directly inside each folder of `dirs`: (name, is a folder) per entry,
-    /// for the folders the index has with their contents (others are left out). One pass over the
-    /// index for all of them, so a batch of changed folders costs one pass.
+    /// for the folders the index has with their contents (others are left out).
     ///
-    /// Relies on parents being added before their children, which both build paths do.
+    /// Uses `self.children` in `O(depth)` per folder when indexed; otherwise falls back to a single
+    /// pass over `self.nodes`. Relies on parents being added before their children.
     pub fn children_of(
         &self,
         dirs: &[PathBuf],
         cancel: &AtomicBool,
     ) -> Vec<(PathBuf, Vec<(String, bool)>)> {
-        #[derive(Default)]
-        struct Step {
-            next: HashMap<String, usize>,
-            /// Index into `dirs` when this step is one of them.
-            target: Option<usize>,
+        if let Some(children) = &self.children {
+            let mut out = Vec::with_capacity(dirs.len());
+            let mut seen_ids = HashSet::with_capacity(dirs.len());
+            for dir in dirs {
+                if cancel.load(Ordering::Relaxed) {
+                    return Vec::new();
+                }
+                let Some(id) = self.resolve(dir, cancel) else {
+                    continue;
+                };
+                if !seen_ids.insert(id) {
+                    continue;
+                }
+                let node = &self.nodes[id as usize];
+                if node.flags() & FLAG_DIR == 0 {
+                    continue;
+                }
+                let kids = children
+                    .of_folder(id)
+                    .iter()
+                    .map(|&cid| {
+                        let child = &self.nodes[cid as usize];
+                        (self.name(child).to_owned(), child.flags() & FLAG_DIR != 0)
+                    })
+                    .collect();
+                out.push((dir.clone(), kids));
+            }
+            return out;
         }
+        self.children_of_scan(dirs, cancel)
+    }
+
+    fn children_of_scan(
+        &self,
+        dirs: &[PathBuf],
+        cancel: &AtomicBool,
+    ) -> Vec<(PathBuf, Vec<(String, bool)>)> {
         // The folders as paths of lowercase names under their root's step.
-        let mut steps: Vec<Step> = Vec::new();
+        let mut steps: Vec<ChildrenScanStep> = Vec::new();
         let mut root_steps: Vec<(String, usize)> = Vec::new();
         for (target, dir) in dirs.iter().enumerate() {
             let Some((root, rel)) = self
@@ -492,7 +743,7 @@ impl Index {
             {
                 step
             } else {
-                steps.push(Step::default());
+                steps.push(ChildrenScanStep::default());
                 root_steps.push((root_name, steps.len() - 1));
                 steps.len() - 1
             };
@@ -501,7 +752,7 @@ impl Index {
                 cur = if let Some(&next) = steps[cur].next.get(&key) {
                     next
                 } else {
-                    steps.push(Step::default());
+                    steps.push(ChildrenScanStep::default());
                     let next = steps.len() - 1;
                     steps[cur].next.insert(key, next);
                     next

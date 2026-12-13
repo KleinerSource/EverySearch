@@ -266,6 +266,7 @@ impl Shared {
                 (overlay.seq(), overlay.len())
             };
             if seq_after != seq_before {
+                self.data_rev.fetch_add(1, Ordering::Release);
                 (self.on_change)();
             }
             if recorded > OVERLAY_MAX {

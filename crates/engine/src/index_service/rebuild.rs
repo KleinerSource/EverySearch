@@ -134,6 +134,9 @@ impl Shared {
                 {
                     return;
                 }
+                if shared.index.read().is_none() {
+                    shared.data_rev.fetch_add(1, Ordering::Release);
+                }
                 (shared.on_change)();
             }
         });

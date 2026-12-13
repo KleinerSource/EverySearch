@@ -2,6 +2,16 @@
 
 All notable changes to EverySearch are documented in this file.
 
+## [0.4.12] - 2026-12-13
+
+### Fixed & Improved
+- **Eliminated Idle/Background High CPU Usage (`大幅降低后台与扫描期 CPU 占用`)**:
+  - Updated `Index::children_of` to resolve directories in `O(depth)` via `self.children` instead of linearly scanning all indexed nodes on every `120ms` filesystem change batch.
+  - Replaced per-node `PathBuf` allocations and overlay map lookups in `Index::search_all` with a single `overlay_superseded_bits` bitset pass.
+  - Split `PresortedEmpty` cache into a pre-sorted base node list plus incremental overlay merge (`apply_overlay_to_presorted`), preventing OS file churn from triggering full 1.5M+ item rescans and parallel sorts; removed per-comparison Unicode heap allocations in `cmp_name_fast` and bounded `scan_pool` / `sort_packed_ids` parallelism (`PAR_SORT_THRESHOLD = 16_384`).
+  - Added `IndexService::data_revision` / `AppState::index_data_revision` so status-only scan progress ticks update the status bar without re-running full searches, coalesced duplicate `UiEvent` bursts, and debounced/throttled `MainWindow` live refreshes (`350ms` active, `1500ms` inactive, immediate catch-up on window activation).
+  - Added negative caching in `AppState::dir_size_or_request` (and channel-full inflight cleanup) to stop unindexed network/unreadable folders from re-queuing every render frame.
+
 ## [0.4.11] - 2026-12-13
 
 ### Added

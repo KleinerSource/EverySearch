@@ -1,7 +1,7 @@
 //! Queries: narrowing from the previous query's matches, and visited items read from disk.
 
 use std::collections::HashMap;
-use std::sync::atomic::AtomicBool;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Weak};
 
 use super::IndexService;
@@ -58,9 +58,12 @@ struct AllNarrow {
 
 pub(super) struct PresortedEmpty {
     index: Weak<Index>,
-    overlay_seq: u64,
     show_hidden: bool,
     sort: SortSpec,
+    base_items: Arc<[u32]>,
+    base_files: usize,
+    base_dirs: usize,
+    overlay_seq: u64,
     result: ResultSet,
 }
 
@@ -155,7 +158,9 @@ impl IndexService {
         } else {
             None
         };
-        let threads = std::thread::available_parallelism().map_or(4, std::num::NonZero::get);
+        let threads = std::thread::available_parallelism()
+            .map_or(4, std::num::NonZero::get)
+            .clamp(2, 8);
         let result = index.search(&Search {
             query: &query,
             limit,
@@ -235,7 +240,6 @@ impl IndexService {
 
     /// Everything-style full-set query with parallel columnar sorting and empty-query cache.
     #[expect(
-        clippy::too_many_lines,
         clippy::too_many_arguments,
         reason = "full search configuration with empty presort cache and narrowing"
     )]
@@ -255,57 +259,9 @@ impl IndexService {
         let overlay = self.shared.overlay.lock().clone();
         let ov_seq = overlay.seq();
 
-        // Fast path: empty query hits the pre-sorted cache when index/overlay/sort match.
+        // Fast path: empty query hits the pre-sorted base cache and only merges current overlay.
         if parsed.is_empty() {
-            {
-                let cache = self.shared.empty_presort.lock();
-                if let Some(hit) = cache.as_ref()
-                    && Weak::ptr_eq(&hit.index, &Arc::downgrade(&index))
-                    && hit.overlay_seq == ov_seq
-                    && hit.show_hidden == show_hidden
-                    && hit.sort == sort
-                {
-                    return Some(hit.result.clone());
-                }
-            }
-            // If cached for another sort column, resort in place instead of rescanning.
-            let resorted = {
-                let cache = self.shared.empty_presort.lock();
-                cache.as_ref().and_then(|hit| {
-                    (Weak::ptr_eq(&hit.index, &Arc::downgrade(&index))
-                        && hit.overlay_seq == ov_seq
-                        && hit.show_hidden == show_hidden)
-                        .then(|| hit.result.resort(Some(&index), sort))
-                })
-            };
-            let result = if let Some(r) = resorted {
-                r
-            } else {
-                let threads = std::thread::available_parallelism().map_or(4, std::num::NonZero::get);
-                let r = index.search_all(
-                    &parsed,
-                    &AllSearchOpts {
-                        show_hidden,
-                        threads,
-                        sort,
-                        within: None,
-                        overlay: Some(&overlay),
-                        cancel: Some(cancel),
-                    },
-                );
-                if r.cancelled {
-                    return None;
-                }
-                r
-            };
-            *self.shared.empty_presort.lock() = Some(PresortedEmpty {
-                index: Arc::downgrade(&index),
-                overlay_seq: ov_seq,
-                show_hidden,
-                sort,
-                result: result.clone(),
-            });
-            return Some(result);
+            return self.search_all_empty(&index, &overlay, ov_seq, sort, show_hidden, cancel);
         }
 
         // Incremental narrowing when extending an AND-only prefix query.
@@ -326,7 +282,9 @@ impl IndexService {
             None
         };
 
-        let threads = std::thread::available_parallelism().map_or(4, std::num::NonZero::get);
+        let threads = std::thread::available_parallelism()
+            .map_or(4, std::num::NonZero::get)
+            .clamp(2, 8);
         let result = index.search_all(
             &parsed,
             &AllSearchOpts {
@@ -358,6 +316,143 @@ impl IndexService {
             });
         }
         Some(result)
+    }
+
+    fn search_all_empty(
+        &self,
+        index: &Arc<Index>,
+        overlay: &crate::index::Overlay,
+        ov_seq: u64,
+        sort: SortSpec,
+        show_hidden: bool,
+        cancel: &AtomicBool,
+    ) -> Option<ResultSet> {
+        let index_weak = Arc::downgrade(index);
+        let plan = {
+            let cache = self.shared.empty_presort.lock();
+            EmptyCachePlan::choose(cache.as_ref(), &index_weak, ov_seq, sort, show_hidden)
+        };
+        let (base_items, base_files, base_dirs, result) = match plan {
+            EmptyCachePlan::Exact(r) => return Some(r),
+            EmptyCachePlan::ApplyOverlay {
+                base_items,
+                base_files,
+                base_dirs,
+            } => {
+                let result = index.apply_overlay_to_presorted(
+                    &base_items,
+                    base_files,
+                    base_dirs,
+                    overlay,
+                    sort,
+                    show_hidden,
+                    cancel,
+                )?;
+                (base_items, base_files, base_dirs, result)
+            }
+            EmptyCachePlan::ResortBase {
+                base_items,
+                base_files,
+                base_dirs,
+            } => {
+                let mut ids = base_items.to_vec();
+                crate::sort::sort_packed_ids(Some(index), &[], &mut ids, sort);
+                if cancel.load(Ordering::Relaxed) {
+                    return None;
+                }
+                let sorted_base: Arc<[u32]> = Arc::from(ids);
+                let result = index.apply_overlay_to_presorted(
+                    &sorted_base,
+                    base_files,
+                    base_dirs,
+                    overlay,
+                    sort,
+                    show_hidden,
+                    cancel,
+                )?;
+                (sorted_base, base_files, base_dirs, result)
+            }
+            EmptyCachePlan::ColdBuild => {
+                let (mut ids, base_files, base_dirs) =
+                    index.collect_empty_base_ids(show_hidden, cancel)?;
+                crate::sort::sort_packed_ids(Some(index), &[], &mut ids, sort);
+                if cancel.load(Ordering::Relaxed) {
+                    return None;
+                }
+                let sorted_base: Arc<[u32]> = Arc::from(ids);
+                let result = index.apply_overlay_to_presorted(
+                    &sorted_base,
+                    base_files,
+                    base_dirs,
+                    overlay,
+                    sort,
+                    show_hidden,
+                    cancel,
+                )?;
+                (sorted_base, base_files, base_dirs, result)
+            }
+        };
+
+        *self.shared.empty_presort.lock() = Some(PresortedEmpty {
+            index: index_weak,
+            show_hidden,
+            sort,
+            base_items,
+            base_files,
+            base_dirs,
+            overlay_seq: ov_seq,
+            result: result.clone(),
+        });
+        Some(result)
+    }
+}
+
+enum EmptyCachePlan {
+    Exact(ResultSet),
+    ApplyOverlay {
+        base_items: Arc<[u32]>,
+        base_files: usize,
+        base_dirs: usize,
+    },
+    ResortBase {
+        base_items: Arc<[u32]>,
+        base_files: usize,
+        base_dirs: usize,
+    },
+    ColdBuild,
+}
+
+impl EmptyCachePlan {
+    fn choose(
+        cached: Option<&PresortedEmpty>,
+        index: &Weak<Index>,
+        ov_seq: u64,
+        sort: SortSpec,
+        show_hidden: bool,
+    ) -> Self {
+        let Some(hit) = cached else {
+            return Self::ColdBuild;
+        };
+        if !Weak::ptr_eq(&hit.index, index) || hit.show_hidden != show_hidden {
+            return Self::ColdBuild;
+        }
+        if hit.sort == sort {
+            if hit.overlay_seq == ov_seq {
+                Self::Exact(hit.result.clone())
+            } else {
+                Self::ApplyOverlay {
+                    base_items: Arc::clone(&hit.base_items),
+                    base_files: hit.base_files,
+                    base_dirs: hit.base_dirs,
+                }
+            }
+        } else {
+            Self::ResortBase {
+                base_items: Arc::clone(&hit.base_items),
+                base_files: hit.base_files,
+                base_dirs: hit.base_dirs,
+            }
+        }
     }
 }
 
@@ -459,5 +554,148 @@ mod search_all_tests {
             .unwrap();
         assert_eq!(r2.len(), 1);
         assert_eq!(r2.resolve_row(idx.as_deref(), 0).unwrap().name, "report_2026.pdf");
+    }
+
+    #[test]
+    fn presorted_empty_cache_merges_overlay_and_tracks_data_revision() {
+        let fs = FakeFs::new();
+        let dir = |name: &str| Entry::new(name, EntryKind::Dir, 0, None, 0);
+        let file = |name: &str, size: u64, secs: u64| {
+            Entry::new(
+                name,
+                EntryKind::File,
+                size,
+                Some(std::time::UNIX_EPOCH + std::time::Duration::from_secs(secs)),
+                0,
+            )
+        };
+        fs.insert_dir(r"C:\", vec![dir("alpha_dir"), dir("zeta_dir")]);
+        fs.insert_dir(
+            r"C:\alpha_dir",
+            vec![
+                file("b.rs", 200, 1_700_000_200),
+                file("delete_me.txt", 50, 1_700_000_050),
+            ],
+        );
+        fs.insert_dir(r"C:\zeta_dir", vec![file("old.md", 10, 1_700_000_010)]);
+
+        let svc = IndexService::start(
+            Arc::clone(&fs) as Arc<dyn Fs>,
+            crate::IndexOptions {
+                roots: vec![PathBuf::from(r"C:\")],
+                ..share_opts(None)
+            },
+            || {},
+        );
+        wait("built", || ready(&svc));
+        let rev_after_build = svc.data_revision();
+        assert!(rev_after_build >= 1);
+
+        let cancel = AtomicBool::new(false);
+        let macros = HashMap::new();
+        // Warm empty_presort cache before overlay mutations.
+        let initial = svc
+            .search_all(
+                "",
+                Clock::default(),
+                QueryModifiers::default(),
+                OrPrecedence::OrTighter,
+                &macros,
+                SortSpec::default(),
+                false,
+                &cancel,
+            )
+            .unwrap();
+        assert_eq!(initial.len(), 6);
+        assert_eq!(svc.data_revision(), rev_after_build);
+
+        // Apply real filesystem changes and feed through shared.enqueue -> drain().
+        fs.insert_dir(
+            r"C:\alpha_dir",
+            vec![
+                file("b.rs", 900, 1_700_000_900),
+                file("a_new.txt", 150, 1_700_000_150),
+            ],
+        );
+        fs.insert_dir(r"C:\", vec![dir("alpha_dir")]);
+        svc.shared.enqueue(
+            [
+                (PathBuf::from(r"C:\alpha_dir\b.rs"), false),
+                (PathBuf::from(r"C:\alpha_dir\a_new.txt"), false),
+                (PathBuf::from(r"C:\alpha_dir\delete_me.txt"), false),
+                (PathBuf::from(r"C:\zeta_dir"), false),
+            ]
+            .into_iter(),
+        );
+        wait("overlay drained", || svc.data_revision() > rev_after_build);
+
+        let idx = svc.snapshot_index().unwrap();
+        let ov_snap = svc.shared.overlay.lock().clone();
+        let parsed_empty = ParsedQuery::parse_simple("", Clock::default());
+
+        for col in [
+            SortColumn::Name,
+            SortColumn::Path,
+            SortColumn::Extension,
+            SortColumn::Size,
+            SortColumn::DateModified,
+        ] {
+            for order in [SortOrder::Asc, SortOrder::Desc] {
+                assert_empty_cache_matches_direct(
+                    &svc,
+                    &idx,
+                    &ov_snap,
+                    &parsed_empty,
+                    SortSpec {
+                        column: col,
+                        order,
+                        dirs_first: true,
+                    },
+                );
+            }
+        }
+    }
+
+    fn assert_empty_cache_matches_direct(
+        svc: &IndexService,
+        idx: &Arc<Index>,
+        ov_snap: &crate::index::Overlay,
+        parsed_empty: &ParsedQuery,
+        sort: SortSpec,
+    ) {
+        let cancel = AtomicBool::new(false);
+        let macros = HashMap::new();
+        let cached = svc
+            .search_all(
+                "",
+                Clock::default(),
+                QueryModifiers::default(),
+                OrPrecedence::OrTighter,
+                &macros,
+                sort,
+                false,
+                &cancel,
+            )
+            .unwrap();
+        let direct = idx.search_all(
+            parsed_empty,
+            &AllSearchOpts {
+                show_hidden: false,
+                threads: 2,
+                sort,
+                within: None,
+                overlay: Some(ov_snap),
+                cancel: Some(&cancel),
+            },
+        );
+        let cached_paths: Vec<PathBuf> = (0..cached.len())
+            .map(|r| cached.resolve_row(Some(idx), r).unwrap().path)
+            .collect();
+        let direct_paths: Vec<PathBuf> = (0..direct.len())
+            .map(|r| direct.resolve_row(Some(idx), r).unwrap().path)
+            .collect();
+        assert_eq!(cached_paths, direct_paths, "mismatch for {sort:?}");
+        assert_eq!(cached.file_count, direct.file_count, "files {sort:?}");
+        assert_eq!(cached.dir_count, direct.dir_count, "dirs {sort:?}");
     }
 }

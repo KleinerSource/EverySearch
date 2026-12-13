@@ -4,6 +4,7 @@
 use std::io;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
+use std::sync::atomic::Ordering;
 use std::time::SystemTime;
 
 use super::{Rebuild, Shared, spawn};
@@ -72,6 +73,7 @@ impl Shared {
     pub(super) fn set_index(&self, mut index: Index) {
         index.index_children();
         *self.index.write() = Some(Arc::new(index));
+        self.data_rev.fetch_add(1, Ordering::Release);
         (self.on_change)();
     }
 

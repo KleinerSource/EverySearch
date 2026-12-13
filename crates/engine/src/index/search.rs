@@ -58,10 +58,12 @@ pub struct SearchResult {
 
 /// Threads that scan the index for queries, started on the first query and kept: starting a
 /// thread per core for every keystroke cost more than scanning millions of names.
-pub(super) fn scan_pool() -> Option<&'static rayon_core::ThreadPool> {
+pub(crate) fn scan_pool() -> Option<&'static rayon_core::ThreadPool> {
     static POOL: std::sync::OnceLock<Option<rayon_core::ThreadPool>> = std::sync::OnceLock::new();
     POOL.get_or_init(|| {
-        let threads = std::thread::available_parallelism().map_or(4, std::num::NonZero::get);
+        let threads = std::thread::available_parallelism()
+            .map_or(4, std::num::NonZero::get)
+            .clamp(2, 8);
         rayon_core::ThreadPoolBuilder::new()
             .num_threads(threads)
             .thread_name(|i| format!("index-scan-{i}"))

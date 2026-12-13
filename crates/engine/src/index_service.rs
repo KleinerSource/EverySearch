@@ -345,6 +345,8 @@ struct Shared {
     fresh_epoch: std::sync::atomic::AtomicU64,
     /// When the last full walk (not a refresh) of these roots ended, Unix seconds.
     last_full_walk: Mutex<Option<u64>>,
+    /// Incremented only when searchable index contents or overlay entries change.
+    data_rev: std::sync::atomic::AtomicU64,
     on_change: Box<dyn Fn() + Send + Sync>,
 }
 
@@ -455,6 +457,7 @@ impl IndexService {
             watch_epoch: std::sync::atomic::AtomicU64::new(0),
             fresh_epoch: std::sync::atomic::AtomicU64::new(0),
             last_full_walk: Mutex::new(None),
+            data_rev: std::sync::atomic::AtomicU64::new(0),
             on_change: Box::new(on_change),
         });
         let weak = Arc::downgrade(&shared);
@@ -548,6 +551,12 @@ impl IndexService {
             live,
             waiting: self.shared.deferred.load(Ordering::Relaxed),
         }
+    }
+
+    /// Monotonically incremented whenever indexed data or overlay entries change (unlike
+    /// `on_change`, which also fires for UI-only scan progress counters).
+    pub fn data_revision(&self) -> u64 {
+        self.shared.data_rev.load(Ordering::Acquire)
     }
 
     /// Rewalks (no-op if a build is already running).

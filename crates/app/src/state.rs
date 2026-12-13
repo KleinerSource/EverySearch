@@ -193,7 +193,7 @@ pub(crate) struct AppState {
     preview: RwLock<PreviewData>,
     preview_gen: AtomicU64,
     preview_tx: flume::Sender<PreviewJob>,
-    dir_sizes: RwLock<HashMap<PathBuf, u64>>,
+    dir_sizes: RwLock<HashMap<PathBuf, Option<u64>>>,
     dir_size_inflight: Mutex<HashSet<PathBuf>>,
     dir_size_cancel: Arc<AtomicBool>,
     dir_size_tx: flume::Sender<PathBuf>,
@@ -532,6 +532,25 @@ impl AppState {
         }
     }
 
+    /// Fingerprint over searchable index & overlay revisions (excluding UI-only scan progress ticks).
+    pub(crate) fn index_data_revision(&self) -> u64 {
+        let mut h: u64 = 0xcbf2_9ce4_8422_2325;
+        let mix = |h: &mut u64, v: u64| {
+            *h ^= v;
+            *h = h.wrapping_mul(0x0100_0000_01b3);
+        };
+        mix(&mut h, self.local_index.read().data_revision());
+        mix(&mut h, self.network_reconcile_gen.load(Ordering::Acquire));
+        let nets = self.network_indexes.read();
+        mix(&mut h, u64::try_from(nets.len()).unwrap_or(u64::MAX));
+        for entry in nets.iter() {
+            mix(&mut h, u64::from(entry.online));
+            mix(&mut h, entry.service.data_revision());
+        }
+        drop(nets);
+        h
+    }
+
     /// Full-set parallel search across local and network indexes, merged cleanly.
     #[expect(clippy::too_many_arguments, reason = "forwards query pipeline options")]
     pub(crate) fn search_all(
@@ -573,7 +592,7 @@ impl AppState {
             sources.push((snap, res));
         }
 
-        MultiResultSet::from_sources(sources, sort)
+        MultiResultSet::from_sources_cancel(sources, sort, Some(cancel))
     }
 
     /// Quick top-N search across local and network indexes for Quick Launcher.
@@ -753,20 +772,20 @@ impl AppState {
             return cached.clone();
         }
         let inserted = self.icon_inflight.lock().insert(key.clone());
-        if inserted {
-            let _ = self.icon_tx.try_send((key, path.to_path_buf()));
+        if inserted && self.icon_tx.try_send((key.clone(), path.to_path_buf())).is_err() {
+            self.icon_inflight.lock().remove(&key);
         }
         None
     }
 
-    /// Returns cached directory byte size or schedules background calculation.
+    /// Returns cached directory byte size or schedules background calculation with negative caching.
     pub(crate) fn dir_size_or_request(&self, dir: &Path) -> Option<u64> {
-        if let Some(&bytes) = self.dir_sizes.read().get(dir) {
-            return Some(bytes);
+        if let Some(&cached) = self.dir_sizes.read().get(dir) {
+            return cached;
         }
         let inserted = self.dir_size_inflight.lock().insert(dir.to_path_buf());
-        if inserted {
-            let _ = self.dir_size_tx.try_send(dir.to_path_buf());
+        if inserted && self.dir_size_tx.try_send(dir.to_path_buf()).is_err() {
+            self.dir_size_inflight.lock().remove(dir);
         }
         None
     }
@@ -1092,25 +1111,30 @@ fn spawn_dir_size_worker(state: &Arc<AppState>, rx: flume::Receiver<PathBuf>) {
                 {
                     {
                         let mut map = state.dir_sizes.write();
-                        for (name, sz) in children {
-                            map.insert(parent.join(name), sz.bytes);
+                        if map.len() > 4096 {
+                            map.clear();
                         }
+                        for (name, sz) in children {
+                            map.insert(parent.join(name), Some(sz.bytes));
+                        }
+                        map.entry(dir.clone()).or_insert(None);
                     }
                     state.dir_size_inflight.lock().remove(&dir);
                     let _ = state.ui_tx.send(UiEvent::DirSizesReady);
                     continue;
                 }
-                // Avoid walking unindexed SMB/NAS shares on table scroll.
-                if !is_network_path(&dir)
-                    && let Some(sz) = dir_size(&RealFs, &dir, &cancel)
+                // Avoid walking unindexed SMB/NAS shares on table scroll, and negatively cache misses.
+                let sz = (!is_network_path(&dir))
+                    .then(|| dir_size(&RealFs, &dir, &cancel).map(|s| s.bytes))
+                    .flatten();
                 {
-                    {
-                        let mut map = state.dir_sizes.write();
-                        if map.len() > 4096 {
-                            map.clear();
-                        }
-                        map.insert(dir.clone(), sz.bytes);
+                    let mut map = state.dir_sizes.write();
+                    if map.len() > 4096 {
+                        map.clear();
                     }
+                    map.insert(dir.clone(), sz);
+                }
+                if sz.is_some() {
                     let _ = state.ui_tx.send(UiEvent::DirSizesReady);
                 }
                 state.dir_size_inflight.lock().remove(&dir);

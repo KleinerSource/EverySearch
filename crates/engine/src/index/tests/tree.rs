@@ -496,4 +496,77 @@ fn children_of_finds_each_folder_once() {
     );
     assert_eq!(names(r"C:\"), Some(vec![("Users".to_owned(), true)]));
     assert_eq!(got.len(), 3, "{got:?}");
+
+    // Same query with `index_children()` enabled must return identical results.
+    index.index_children();
+    let indexed_got = index.children_of(&dirs, &AtomicBool::new(false));
+    assert_eq!(indexed_got, got);
+}
+
+#[test]
+fn overlay_superseded_bits_matches_paths_with_and_without_children_table() {
+    let mut index = Index {
+        roots: vec![PathBuf::from(r"C:\")],
+        ..Index::default()
+    };
+    let root = index.push(NO_PARENT, r"C:\", FLAG_DIR, 0, 0).unwrap();
+    let docs = index.push(root, "Docs", FLAG_DIR, 0, 0).unwrap();
+    let sub = index.push(docs, "Sub", FLAG_DIR, 0, 0).unwrap();
+    let sub_file = index.push(sub, "old.txt", 0, 10, 0).unwrap();
+    let kept_file = index.push(docs, "keep.txt", 0, 20, 0).unwrap();
+    let updated_file = index.push(docs, "edit.txt", 0, 30, 0).unwrap();
+    let _link = index
+        .push(docs, "junction", FLAG_DIR | FLAG_LINK, 0, 0)
+        .unwrap();
+
+    let mut overlay = Overlay::default();
+    overlay.record(PathBuf::from(r"C:\Docs\Sub"), None);
+    // Added path underneath removed folder must not stop subtree removal marking.
+    overlay.record(
+        PathBuf::from(r"C:\Docs\Sub\old.txt"),
+        Some(Seen {
+            is_dir: false,
+            hidden: false,
+            cloud: false,
+            attrs: 0,
+            size: 99,
+            modified: 1,
+        }),
+    );
+    overlay.record(
+        PathBuf::from(r"C:\docs\EDIT.txt"),
+        Some(Seen {
+            is_dir: false,
+            hidden: false,
+            cloud: false,
+            attrs: 0,
+            size: 40,
+            modified: 2,
+        }),
+    );
+
+    let cancel = AtomicBool::new(false);
+    let check = |bits: &[u64]| {
+        let is_set = |id: u32| (bits[id as usize / 64] & (1u64 << (id as usize % 64))) != 0;
+        assert!(is_set(sub));
+        assert!(is_set(sub_file));
+        assert!(is_set(updated_file));
+        assert!(!is_set(kept_file));
+        assert!(!is_set(docs));
+    };
+
+    let crate::index::tree::SupersededBits::Bits(trie_bits) =
+        index.overlay_superseded_bits(&overlay, &cancel)
+    else {
+        panic!("expected trie superseded bits");
+    };
+    check(&trie_bits);
+
+    index.index_children();
+    let crate::index::tree::SupersededBits::Bits(children_bits) =
+        index.overlay_superseded_bits(&overlay, &cancel)
+    else {
+        panic!("expected children superseded bits");
+    };
+    assert_eq!(children_bits, trie_bits);
 }

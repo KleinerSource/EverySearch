@@ -8,10 +8,13 @@ use std::cmp::Ordering;
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering as AtomicOrdering};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use rayon::prelude::*;
 use serde::{Deserialize, Serialize};
+
+const PAR_SORT_THRESHOLD: usize = 16_384;
 
 use crate::index::{FLAG_DIR, Index, NO_PARENT, is_cloud_file};
 
@@ -288,10 +291,17 @@ fn packed_mtime(index: Option<&Index>, overlay_hits: &[OverlayHit], packed: u32)
     }
 }
 
-fn build_parent_cache(index: Option<&Index>, ids: &[u32]) -> HashMap<u32, String> {
+fn build_parent_cache(
+    index: Option<&Index>,
+    ids: &[u32],
+    cancel: Option<&AtomicBool>,
+) -> Option<HashMap<u32, String>> {
     let mut parent_cache: HashMap<u32, String> = HashMap::new();
     if let Some(idx) = index {
-        for &packed in ids {
+        for (i, &packed) in ids.iter().enumerate() {
+            if i.trailing_zeros() >= 14 && cancel.is_some_and(|c| c.load(AtomicOrdering::Relaxed)) {
+                return None;
+            }
             if packed & OVERLAY_BIT == 0 {
                 let p = idx.parent_of(packed as usize);
                 if p != NO_PARENT && !parent_cache.contains_key(&p) {
@@ -301,7 +311,7 @@ fn build_parent_cache(index: Option<&Index>, ids: &[u32]) -> HashMap<u32, String
             }
         }
     }
-    parent_cache
+    Some(parent_cache)
 }
 
 fn packed_parent<'a>(
@@ -342,9 +352,33 @@ pub struct MultiResultSet {
     pub cancelled: bool,
 }
 
+fn collect_parent_caches(
+    sources: &[(Option<Arc<Index>>, ResultSet)],
+    sort: SortSpec,
+    cancel: Option<&AtomicBool>,
+) -> Option<Vec<HashMap<u32, String>>> {
+    if sort.column != SortColumn::Path {
+        return Some(Vec::new());
+    }
+    let mut caches = Vec::with_capacity(sources.len());
+    for (idx, rs) in sources {
+        caches.push(build_parent_cache(idx.as_deref(), &rs.items, cancel)?);
+    }
+    Some(caches)
+}
+
 impl MultiResultSet {
     /// Merges already-sorted `(snapshot, ResultSet)` pairs into a single unified result set.
     pub fn from_sources(sources: Vec<(Option<Arc<Index>>, ResultSet)>, sort: SortSpec) -> Self {
+        Self::from_sources_cancel(sources, sort, None)
+    }
+
+    /// Merges already-sorted `(snapshot, ResultSet)` pairs with periodic cancellation support.
+    pub fn from_sources_cancel(
+        sources: Vec<(Option<Arc<Index>>, ResultSet)>,
+        sort: SortSpec,
+        cancel: Option<&AtomicBool>,
+    ) -> Self {
         let t0 = std::time::Instant::now();
         let mut non_empty = Vec::new();
         let mut file_count = 0usize;
@@ -362,6 +396,14 @@ impl MultiResultSet {
             }
         }
 
+        if cancelled || cancel.is_some_and(|c| c.load(AtomicOrdering::Relaxed)) {
+            return Self {
+                elapsed: query_elapsed + t0.elapsed(),
+                cancelled: true,
+                ..Self::default()
+            };
+        }
+
         if non_empty.len() <= 1 {
             return Self {
                 sources: Arc::from(non_empty),
@@ -369,56 +411,71 @@ impl MultiResultSet {
                 file_count,
                 dir_count,
                 elapsed: query_elapsed + t0.elapsed(),
-                cancelled,
+                cancelled: false,
             };
         }
 
         let total: usize = non_empty.iter().map(|(_, rs)| rs.len()).sum();
-        let parent_caches: Vec<HashMap<u32, String>> = if sort.column == SortColumn::Path {
-            non_empty
-                .iter()
-                .map(|(idx, rs)| build_parent_cache(idx.as_deref(), &rs.items))
-                .collect()
-        } else {
-            Vec::new()
+        let Some(parent_caches) = collect_parent_caches(&non_empty, sort, cancel) else {
+            return Self {
+                elapsed: query_elapsed + t0.elapsed(),
+                cancelled: true,
+                ..Self::default()
+            };
         };
 
         let mut heads = vec![0usize; non_empty.len()];
+        let mut active: Vec<usize> = (0..non_empty.len()).collect();
         let mut merged = Vec::with_capacity(total);
 
-        loop {
-            let mut best: Option<usize> = None;
-            for (src_i, (_, rs)) in non_empty.iter().enumerate() {
-                let row = heads[src_i];
-                if row >= rs.items.len() {
-                    continue;
-                }
-                match best {
-                    None => best = Some(src_i),
-                    Some(prev_i) => {
-                        let a_row = heads[prev_i];
-                        let ord = cmp_source_entries(
-                            &non_empty[prev_i],
-                            parent_caches.get(prev_i),
-                            non_empty[prev_i].1.items[a_row],
-                            &non_empty[src_i],
-                            parent_caches.get(src_i),
-                            rs.items[row],
-                            sort,
-                        );
-                        if ord == Ordering::Greater {
-                            best = Some(src_i);
-                        }
-                    }
+        while active.len() > 1 {
+            if merged.len().trailing_zeros() >= 12
+                && cancel.is_some_and(|c| c.load(AtomicOrdering::Relaxed))
+            {
+                return Self {
+                    elapsed: query_elapsed + t0.elapsed(),
+                    cancelled: true,
+                    ..Self::default()
+                };
+            }
+            let mut best_pos = 0usize;
+            for pos in 1..active.len() {
+                let prev_i = active[best_pos];
+                let src_i = active[pos];
+                let ord = cmp_source_entries(
+                    &non_empty[prev_i],
+                    parent_caches.get(prev_i),
+                    non_empty[prev_i].1.items[heads[prev_i]],
+                    &non_empty[src_i],
+                    parent_caches.get(src_i),
+                    non_empty[src_i].1.items[heads[src_i]],
+                    sort,
+                );
+                if ord == Ordering::Greater {
+                    best_pos = pos;
                 }
             }
-            let Some(winner) = best else {
-                break;
-            };
+            let winner = active[best_pos];
             let row = heads[winner];
             heads[winner] += 1;
             let packed_ref = ((winner as u64) << 32) | u64::from(row as u32);
             merged.push(packed_ref);
+            if heads[winner] >= non_empty[winner].1.items.len() {
+                active.swap_remove(best_pos);
+            }
+        }
+
+        if let Some(&last) = active.first() {
+            if cancel.is_some_and(|c| c.load(AtomicOrdering::Relaxed)) {
+                return Self {
+                    elapsed: query_elapsed + t0.elapsed(),
+                    cancelled: true,
+                    ..Self::default()
+                };
+            }
+            let start = heads[last];
+            let end = non_empty[last].1.items.len();
+            merged.extend((start..end).map(|r| ((last as u64) << 32) | u64::from(r as u32)));
         }
 
         Self {
@@ -427,7 +484,7 @@ impl MultiResultSet {
             file_count,
             dir_count,
             elapsed: query_elapsed + t0.elapsed(),
-            cancelled,
+            cancelled: false,
         }
     }
 
@@ -535,7 +592,7 @@ fn cmp_source_entries(
     }
 }
 
-/// Fast ASCII case-insensitive comparison with exact UTF-8 tie-breaker (zero allocations).
+/// Fast ASCII case-insensitive comparison with exact UTF-8 tie-breaker (zero heap allocations).
 pub(crate) fn cmp_name_fast(a: &str, b: &str) -> Ordering {
     if a.is_ascii() && b.is_ascii() {
         for (&ba, &bb) in a.as_bytes().iter().zip(b.as_bytes()) {
@@ -546,16 +603,82 @@ pub(crate) fn cmp_name_fast(a: &str, b: &str) -> Ordering {
         }
         return a.len().cmp(&b.len()).then_with(|| a.cmp(b));
     }
-    let al = a.to_lowercase();
-    let bl = b.to_lowercase();
-    al.cmp(&bl).then_with(|| a.cmp(b))
+    a.chars()
+        .flat_map(char::to_lowercase)
+        .cmp(b.chars().flat_map(char::to_lowercase))
+        .then_with(|| a.cmp(b))
 }
 
-/// Sorts packed IDs in parallel directly against the index's columnar arrays.
-#[expect(
-    clippy::too_many_lines,
-    reason = "dispatches Rayon parallel sort across all columnar sort keys cleanly"
-)]
+/// Compares two packed IDs from a single `(index, overlay_hits)` pair under `sort`.
+#[inline]
+pub(crate) fn cmp_packed_ids(
+    index: Option<&Index>,
+    overlay_hits: &[OverlayHit],
+    a: u32,
+    b: u32,
+    sort: SortSpec,
+    cmp_parents: impl FnOnce() -> Ordering,
+) -> Ordering {
+    if sort.dirs_first {
+        let dir_ord =
+            packed_is_dir(index, overlay_hits, b).cmp(&packed_is_dir(index, overlay_hits, a));
+        if dir_ord != Ordering::Equal {
+            return dir_ord;
+        }
+    }
+
+    let apply_order = |ord: Ordering| -> Ordering {
+        match sort.order {
+            SortOrder::Asc => ord,
+            SortOrder::Desc => ord.reverse(),
+        }
+    };
+
+    let name_a = packed_name(index, overlay_hits, a);
+    let name_b = packed_name(index, overlay_hits, b);
+
+    match sort.column {
+        SortColumn::Name | SortColumn::Relevance => apply_order(cmp_name_fast(name_a, name_b)),
+        SortColumn::Extension => {
+            let ea = if packed_is_dir(index, overlay_hits, a) {
+                ""
+            } else {
+                ext_of_name(name_a)
+            };
+            let eb = if packed_is_dir(index, overlay_hits, b) {
+                ""
+            } else {
+                ext_of_name(name_b)
+            };
+            apply_order(cmp_name_fast(ea, eb).then_with(|| cmp_name_fast(name_a, name_b)))
+        }
+        SortColumn::Size => apply_order(
+            packed_size(index, overlay_hits, a).cmp(&packed_size(index, overlay_hits, b)),
+        )
+        .then_with(|| cmp_name_fast(name_a, name_b)),
+        SortColumn::DateModified => apply_order(
+            packed_mtime(index, overlay_hits, a).cmp(&packed_mtime(index, overlay_hits, b)),
+        )
+        .then_with(|| cmp_name_fast(name_a, name_b)),
+        SortColumn::Path => apply_order(cmp_parents().then_with(|| cmp_name_fast(name_a, name_b))),
+    }
+}
+
+fn sort_slice<F>(ids: &mut [u32], cmp: F)
+where
+    F: Fn(&u32, &u32) -> Ordering + Sync,
+{
+    if ids.len() < PAR_SORT_THRESHOLD {
+        ids.sort_unstable_by(|a, b| cmp(a, b));
+    } else if let Some(pool) = crate::index::scan_pool() {
+        pool.install(|| ids.par_sort_unstable_by(|a, b| cmp(a, b)));
+    } else {
+        ids.par_sort_unstable_by(|a, b| cmp(a, b));
+    }
+}
+
+/// Sorts packed IDs directly against the index's columnar arrays, using `scan_pool` only when
+/// `ids.len() >= PAR_SORT_THRESHOLD`.
 pub fn sort_packed_ids(
     index: Option<&Index>,
     overlay_hits: &[OverlayHit],
@@ -566,148 +689,22 @@ pub fn sort_packed_ids(
         return;
     }
 
-    let is_dir_of = |packed: u32| -> bool {
-        if packed & OVERLAY_BIT != 0 {
-            overlay_hits
-                .get((packed & !OVERLAY_BIT) as usize)
-                .is_some_and(|h| h.is_dir)
-        } else if let Some(idx) = index {
-            idx.is_dir_of(packed as usize)
-        } else {
-            false
-        }
-    };
-
-    let name_of = |packed: u32| -> &str {
-        if packed & OVERLAY_BIT != 0 {
-            overlay_hits
-                .get((packed & !OVERLAY_BIT) as usize)
-                .map_or("", |h| h.name.as_str())
-        } else if let Some(idx) = index {
-            idx.name_of(packed as usize)
-        } else {
-            ""
-        }
-    };
-
-    let dir_tie = |a: u32, b: u32| -> Ordering {
-        if sort.dirs_first {
-            is_dir_of(b).cmp(&is_dir_of(a))
-        } else {
-            Ordering::Equal
-        }
-    };
-
-    let apply_order = |ord: Ordering| -> Ordering {
-        match sort.order {
-            SortOrder::Asc => ord,
-            SortOrder::Desc => ord.reverse(),
-        }
-    };
-
-    match sort.column {
-        SortColumn::Name | SortColumn::Relevance => {
-            ids.par_sort_unstable_by(|&a, &b| {
-                dir_tie(a, b).then_with(|| apply_order(cmp_name_fast(name_of(a), name_of(b))))
-            });
-        }
-        SortColumn::Extension => {
-            ids.par_sort_unstable_by(|&a, &b| {
-                dir_tie(a, b).then_with(|| {
-                    let ea = if is_dir_of(a) {
-                        ""
-                    } else {
-                        ext_of_name(name_of(a))
-                    };
-                    let eb = if is_dir_of(b) {
-                        ""
-                    } else {
-                        ext_of_name(name_of(b))
-                    };
-                    apply_order(
-                        cmp_name_fast(ea, eb).then_with(|| cmp_name_fast(name_of(a), name_of(b))),
-                    )
-                })
-            });
-        }
-        SortColumn::Size => {
-            let size_of = |packed: u32| -> u64 {
-                if packed & OVERLAY_BIT != 0 {
-                    overlay_hits
-                        .get((packed & !OVERLAY_BIT) as usize)
-                        .map_or(0, |h| h.size)
-                } else if let Some(idx) = index {
-                    idx.size(packed as usize)
-                } else {
-                    0
-                }
-            };
-            ids.par_sort_unstable_by(|&a, &b| {
-                dir_tie(a, b).then_with(|| {
-                    apply_order(size_of(a).cmp(&size_of(b)))
-                        .then_with(|| cmp_name_fast(name_of(a), name_of(b)))
-                })
-            });
-        }
-        SortColumn::DateModified => {
-            let mtime_of = |packed: u32| -> u32 {
-                if packed & OVERLAY_BIT != 0 {
-                    overlay_hits
-                        .get((packed & !OVERLAY_BIT) as usize)
-                        .map_or(0, |h| h.modified)
-                } else if let Some(idx) = index {
-                    idx.mtime_of(packed as usize)
-                } else {
-                    0
-                }
-            };
-            ids.par_sort_unstable_by(|&a, &b| {
-                dir_tie(a, b).then_with(|| {
-                    apply_order(mtime_of(a).cmp(&mtime_of(b)))
-                        .then_with(|| cmp_name_fast(name_of(a), name_of(b)))
-                })
-            });
-        }
-        SortColumn::Path => {
-            // Precompute parent path strings once per unique parent ID so millions of sibling
-            // files do not re-walk parent chains during sorting.
-            let mut parent_cache: HashMap<u32, String> = HashMap::new();
-            if let Some(idx) = index {
-                for &packed in ids.iter() {
-                    if packed & OVERLAY_BIT == 0 {
-                        let p = idx.parent_of(packed as usize);
-                        if p != NO_PARENT && !parent_cache.contains_key(&p) {
-                            let s = idx.path_of(p).to_string_lossy().to_lowercase();
-                            parent_cache.insert(p, s);
-                        }
-                    }
-                }
-            }
-            let parent_of = |packed: u32| -> &str {
-                if packed & OVERLAY_BIT != 0 {
-                    overlay_hits
-                        .get((packed & !OVERLAY_BIT) as usize)
-                        .map_or("", |h| h.parent.as_str())
-                } else if let Some(idx) = index {
-                    let p = idx.parent_of(packed as usize);
-                    if p == NO_PARENT {
-                        ""
-                    } else {
-                        parent_cache.get(&p).map_or("", String::as_str)
-                    }
-                } else {
-                    ""
-                }
-            };
-            ids.par_sort_unstable_by(|&a, &b| {
-                dir_tie(a, b).then_with(|| {
-                    apply_order(
-                        cmp_name_fast(parent_of(a), parent_of(b))
-                            .then_with(|| cmp_name_fast(name_of(a), name_of(b))),
-                    )
-                })
-            });
-        }
+    if sort.column == SortColumn::Path {
+        // Precompute parent path strings once per unique parent ID so millions of sibling
+        // files do not re-walk parent chains during sorting.
+        let parent_cache = build_parent_cache(index, ids, None).unwrap_or_default();
+        sort_slice(ids, |&a, &b| {
+            cmp_packed_ids(index, overlay_hits, a, b, sort, || {
+                cmp_name_fast(
+                    packed_parent(index, overlay_hits, &parent_cache, a),
+                    packed_parent(index, overlay_hits, &parent_cache, b),
+                )
+            })
+        });
+    } else {
+        sort_slice(ids, |&a, &b| {
+            cmp_packed_ids(index, overlay_hits, a, b, sort, || Ordering::Equal)
+        });
     }
 }
 
@@ -817,5 +814,72 @@ mod tests {
             .map(|row| by_size_desc.resolve_row(row).unwrap().name)
             .collect();
         assert_eq!(sized, vec!["beta.md", "gamma.txt", "delta.rs", "alpha.rs"]);
+    }
+
+    #[test]
+    fn cmp_name_fast_handles_ascii_and_unicode_case_insensitively() {
+        use std::cmp::Ordering;
+
+        use super::cmp_name_fast;
+
+        assert_eq!(cmp_name_fast("alpha.txt", "BETA.TXT"), Ordering::Less);
+        assert_eq!(cmp_name_fast("Alpha.txt", "alpha.txt"), Ordering::Less);
+        assert_eq!(cmp_name_fast("alpha.txt", "alpha.txt"), Ordering::Equal);
+        assert_eq!(cmp_name_fast("Äpfel.txt", "äpfel.txt"), Ordering::Less);
+        assert_eq!(cmp_name_fast("季报告.docx", "季报告.docx"), Ordering::Equal);
+        assert_eq!(cmp_name_fast("readme.md", "季报告.docx"), Ordering::Less);
+    }
+
+    #[test]
+    fn multi_result_set_from_sources_cancel_honors_cancel_and_exhausts_tail() {
+        let (_d1, i1) = build_temp_index(&[("a.txt", 1), ("b.txt", 2)]);
+        let (_d2, i2) = build_temp_index(&[("c.txt", 3), ("d.txt", 4), ("e.txt", 5)]);
+        let clock = Clock {
+            now: 1_700_000_000,
+            utc_offset: 0,
+        };
+        let parsed = ParsedQuery::parse(
+            "file:",
+            clock,
+            QueryModifiers::default(),
+            OrPrecedence::OrTighter,
+            &HashMap::new(),
+        );
+        let sort = SortSpec {
+            column: SortColumn::Name,
+            order: SortOrder::Asc,
+            dirs_first: true,
+        };
+        let opts = AllSearchOpts {
+            show_hidden: false,
+            threads: 1,
+            sort,
+            within: None,
+            overlay: None,
+            cancel: None,
+        };
+        let r1 = i1.search_all(&parsed, &opts);
+        let r2 = i2.search_all(&parsed, &opts);
+
+        let merged = MultiResultSet::from_sources_cancel(
+            vec![
+                (Some(Arc::clone(&i1)), r1.clone()),
+                (Some(Arc::clone(&i2)), r2.clone()),
+            ],
+            sort,
+            Some(&AtomicBool::new(false)),
+        );
+        assert!(!merged.cancelled);
+        let names: Vec<String> = (0..merged.len())
+            .map(|row| merged.resolve_row(row).unwrap().name)
+            .collect();
+        assert_eq!(names, vec!["a.txt", "b.txt", "c.txt", "d.txt", "e.txt"]);
+
+        let cancelled = MultiResultSet::from_sources_cancel(
+            vec![(Some(Arc::clone(&i1)), r1), (Some(Arc::clone(&i2)), r2)],
+            sort,
+            Some(&AtomicBool::new(true)),
+        );
+        assert!(cancelled.cancelled);
     }
 }

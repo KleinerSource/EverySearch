@@ -67,6 +67,7 @@ pub(crate) struct QuickLauncher {
     hits: Vec<LauncherItem>,
     selected: usize,
     last_query: Option<String>,
+    last_searched_rev: u64,
     focus_handle: FocusHandle,
     scroll: UniformListScrollHandle,
     opened_at: Instant,
@@ -109,6 +110,7 @@ impl QuickLauncher {
             hits: Vec::new(),
             selected: 0,
             last_query: None,
+            last_searched_rev: 0,
             focus_handle,
             scroll: UniformListScrollHandle::new(),
             opened_at: Instant::now(),
@@ -131,7 +133,15 @@ impl QuickLauncher {
         cx.notify();
     }
 
+    pub(crate) fn on_index_changed(&mut self, cx: &mut Context<Self>) {
+        if self.state.index_data_revision() == self.last_searched_rev {
+            return;
+        }
+        self.run_query(cx);
+    }
+
     pub(crate) fn run_query(&mut self, cx: &mut Context<Self>) {
+        self.last_searched_rev = self.state.index_data_revision();
         let query = self.input.read(cx).committed_text();
         let trimmed = query.trim();
         let prev_path = self.hits.get(self.selected).map(|h| h.path.clone());

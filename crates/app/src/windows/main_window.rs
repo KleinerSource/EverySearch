@@ -49,6 +49,28 @@ use crate::windows::result_table::{
 const MAX_BULK_ITEMS: usize = 10_000;
 const MAX_OPEN_AT_ONCE: usize = 15;
 const EDGE_SCROLL_FACTOR: f32 = 0.5;
+const LIVE_REFRESH_ACTIVE_DEBOUNCE: Duration = Duration::from_millis(350);
+const LIVE_REFRESH_INACTIVE_DEBOUNCE: Duration = Duration::from_millis(1500);
+
+struct LiveRefreshState {
+    last_searched_rev: u64,
+    in_flight: bool,
+    pending: bool,
+    timer_armed: bool,
+    timer_gen: Arc<AtomicU64>,
+}
+
+impl LiveRefreshState {
+    fn new() -> Self {
+        Self {
+            last_searched_rev: 0,
+            in_flight: false,
+            pending: false,
+            timer_armed: false,
+            timer_gen: Arc::new(AtomicU64::new(0)),
+        }
+    }
+}
 
 struct MarqueeState {
     start_content: Point<Pixels>,
@@ -196,6 +218,7 @@ pub(crate) struct MainWindow {
     bounds_save_gen: Arc<AtomicU64>,
     search_gen: Arc<AtomicU64>,
     cancel_search: Arc<AtomicBool>,
+    live_refresh: LiveRefreshState,
     _subs: Vec<Subscription>,
 }
 
@@ -239,6 +262,19 @@ impl MainWindow {
             this.on_window_bounds_changed(win, cx);
         });
 
+        let sub_activation = cx.observe_window_activation(window, |this, win, cx| {
+            if win.is_window_active()
+                && this.live_refresh.pending
+                && !this.live_refresh.in_flight
+            {
+                this.live_refresh.pending = false;
+                this.live_refresh.timer_armed = false;
+                if this.state.index_data_revision() != this.live_refresh.last_searched_rev {
+                    this.refresh_search(cx);
+                }
+            }
+        });
+
         let mut win = Self {
             state,
             search_input,
@@ -269,7 +305,8 @@ impl MainWindow {
             bounds_save_gen: Arc::new(AtomicU64::new(0)),
             search_gen: Arc::new(AtomicU64::new(0)),
             cancel_search: Arc::new(AtomicBool::new(false)),
-            _subs: vec![sub_input, sub_bounds],
+            live_refresh: LiveRefreshState::new(),
+            _subs: vec![sub_input, sub_bounds, sub_activation],
         };
         win.refresh_search(cx);
         win
@@ -339,7 +376,51 @@ impl MainWindow {
         cx.notify();
     }
 
+    pub(crate) fn on_index_changed(&mut self, window: &Window, cx: &mut Context<Self>) {
+        cx.notify();
+        if self.state.index_data_revision() == self.live_refresh.last_searched_rev {
+            return;
+        }
+        self.live_refresh.pending = true;
+        if self.live_refresh.in_flight || self.live_refresh.timer_armed {
+            return;
+        }
+        let delay = if window.is_window_active() {
+            LIVE_REFRESH_ACTIVE_DEBOUNCE
+        } else {
+            LIVE_REFRESH_INACTIVE_DEBOUNCE
+        };
+        self.schedule_live_refresh(delay, cx);
+    }
+
+    fn schedule_live_refresh(&mut self, delay: Duration, cx: &mut Context<Self>) {
+        self.live_refresh.timer_armed = true;
+        let seq = self.live_refresh.timer_gen.fetch_add(1, Ordering::Relaxed) + 1;
+        let timer_gen = Arc::clone(&self.live_refresh.timer_gen);
+        cx.spawn(async move |this, cx| {
+            cx.background_executor().timer(delay).await;
+            if timer_gen.load(Ordering::Relaxed) != seq {
+                return;
+            }
+            let _ = this.update(cx, |win, cx| {
+                win.live_refresh.timer_armed = false;
+                if win.live_refresh.pending && !win.live_refresh.in_flight {
+                    win.live_refresh.pending = false;
+                    if win.state.index_data_revision() != win.live_refresh.last_searched_rev {
+                        win.refresh_search(cx);
+                    }
+                }
+            });
+        })
+        .detach();
+    }
+
     pub(crate) fn refresh_search(&mut self, cx: &mut Context<Self>) {
+        self.live_refresh.pending = false;
+        self.live_refresh.timer_armed = false;
+        self.live_refresh.timer_gen.fetch_add(1, Ordering::Relaxed);
+        self.live_refresh.in_flight = true;
+        self.live_refresh.last_searched_rev = self.state.index_data_revision();
         self.cancel_search.store(true, Ordering::Relaxed);
         let cancel = Arc::new(AtomicBool::new(false));
         self.cancel_search = Arc::clone(&cancel);
@@ -400,7 +481,16 @@ impl MainWindow {
                 return;
             }
             let _ = this.update(cx, |win, cx| {
-                win.apply_search_results(query_key, res, elapsed_ms, cx);
+                win.live_refresh.in_flight = false;
+                if !res.cancelled {
+                    win.apply_search_results(query_key, res, elapsed_ms, cx);
+                }
+                if win.live_refresh.pending
+                    && !win.live_refresh.timer_armed
+                    && win.state.index_data_revision() != win.live_refresh.last_searched_rev
+                {
+                    win.schedule_live_refresh(LIVE_REFRESH_ACTIVE_DEBOUNCE, cx);
+                }
             });
         })
         .detach();
